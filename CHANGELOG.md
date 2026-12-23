@@ -1,5 +1,24 @@
 # Revision history for forms-data-format
 
+## Unreleased
+
+* `fillPDF` writes the incremental update in the form of the cross-reference
+  section it supersedes: a cross-reference stream (PDF 1.5+) after a stream,
+  a traditional table otherwise.  Ghostscript could not open a document whose
+  cross-reference stream was followed by a table.
+* `fillPDF` only writes the fields whose value changes, and leaves the file
+  untouched when none does.  Previously every field was rewritten on every
+  fill, because the values were compared as raw bytes although the same text
+  has many spellings (an absent `/V`, a UTF-16BE BOM-only string, …).
+* `fillPDF` writes a name value as a PDF name and a string value as a string,
+  instead of always following the type of the value already stored, and it
+  sets a check box's `/AS` appearance state along with its `/V` so that the
+  box is shown ticked.
+* `fillPDF` also rewrites the AcroForm dictionary with `/NeedAppearances true`
+  and without `/XFA`, so that viewers generate the appearance streams of the
+  changed fields from their values rather than drawing the stale ones, and do
+  not prefer the stale XFA data over the written values.
+
 ## 0.4 -- 2026-03-18
 
 * Added module `Text.FDF.PDF` with `parsePDF` and `fillPDF` functions for

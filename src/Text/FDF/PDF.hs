@@ -31,7 +31,7 @@ import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -63,8 +63,8 @@ data PDF = PDF
 -- object streams.
 parsePDF :: ByteString -> Either String PDF
 parsePDF bs = do
-  (_, xref, _trailer, dec, _enc, fieldsArr) <- loadAcroFormFields bs
-  fields <- catMaybes <$> mapM (loadFieldObj bs xref dec) fieldsArr
+  doc <- loadAcroForm bs
+  fields <- catMaybes <$> mapM (loadFieldObj bs (formXRef doc) (formDecryptor doc)) (formFields doc)
   fdf <- case fields of
     []  -> Right $ FDF
              "1 0 obj\n"
@@ -87,37 +87,70 @@ parsePDF bs = do
 -- new field-value objects are AES-encrypted with the same key as the original
 -- body; the incremental update trailer carries both @\/Encrypt@ and @\/ID@ so
 -- readers can decrypt both the original body objects and the new field objects.
+--
+-- Only the fields whose value actually changes are written, so filling a form
+-- with the values it already holds leaves the file as it is.  Along with them
+-- a new version of the AcroForm dictionary is written (see 'updatedAcroForm').
 fillPDF :: FDF -> PDF -> Either String PDF
 fillPDF fdf pdf = do
   let pdfBytes = source pdf
-  (xrefOff, xref, trailer, dec, enc, fieldsArr) <- loadAcroFormFields pdfBytes
+  doc <- loadAcroForm pdfBytes
   -- Build mapping:  full path → (objNum, current dict)
-  pathMap      <- buildPathMap pdfBytes xref dec [] fieldsArr
-  -- Collect leaf-value updates from FDF
-  let updates   = collectUpdates [] (body fdf)
-  -- Apply updates: produce list of (objNum, new dict)
-  let totalObjs = fromMaybe 0 $ do
-        PDFInt n <- Map.lookup "Size" trailer
-        return n
-  (newObjs, _) <- foldl' (applyUpdate pathMap) (Right ([], totalObjs)) updates
-  let newBytes = if null newObjs
+  pathMap <- buildPathMap pdfBytes (formXRef doc) (formDecryptor doc) [] (formFields doc)
+  -- Collect leaf-value updates from FDF, then apply them: a list of (objNum, new dict)
+  (changed, _) <- foldl' (applyUpdate pathMap) (Right ([], formSize doc)) (collectUpdates [] (body fdf))
+  let newBytes = if null changed
         then pdfBytes
-        else appendIncrementalUpdate enc pdfBytes xrefOff trailer newObjs
+        else appendIncrementalUpdate (formEncryptor doc) pdfBytes (formXRefOffset doc)
+                                    (xrefIsStream pdfBytes (formXRefOffset doc)) (formTrailer doc)
+                                    ((formAcroRef doc, updatedAcroForm (formAcroForm doc)) : changed)
   -- Re-parse so the returned 'form' accurately reflects *all* fields in the
   -- filled PDF (including those not mentioned in the input FDF).
   parsePDF newBytes
+
+-- | The AcroForm dictionary as 'fillPDF' rewrites it.
+--
+-- @\/NeedAppearances@ is set so that the viewer constructs the appearance
+-- streams of the fields itself, from their values.  A form's widgets usually
+-- come with a pre-built appearance stream, and that is what gets drawn: a
+-- changed @\/V@ alone leaves the old text on the page.  Check boxes are the
+-- exception, their appearances are fixed per state and chosen with @\/AS@.
+--
+-- @\/XFA@ is dropped.  An XFA form (made with Adobe LiveCycle) carries its data
+-- in XFA packets, which this library neither reads nor writes; a viewer finding
+-- both shows the XFA data and ignores the AcroForm values written here.  Without
+-- @\/XFA@ the very same widgets are shown as an ordinary AcroForm.
+updatedAcroForm :: Map ByteString PDFValue -> Map ByteString PDFValue
+updatedAcroForm = Map.insert "NeedAppearances" (PDFBool True) . Map.delete "XFA"
+
+-- | Is the cross-reference section at the given offset a cross-reference
+-- stream (PDF 1.5+), as opposed to a traditional table?  A section starts with
+-- the @xref@ keyword if and only if it is a table; a stream starts directly
+-- with its @N 0 obj@ header.  The emitter mirrors the form of the section it
+-- supersedes (see 'appendIncrementalUpdate').
+xrefIsStream :: ByteString -> Int64 -> Bool
+xrefIsStream bs off = not ("xref" `BS.isPrefixOf` BS.drop (fromIntegral off) bs)
 
 -- | Serialize a 'PDF' value back to its byte-level representation.
 serializePDF :: PDF -> ByteString
 serializePDF = source
 
--- | Parse the PDF cross-reference tables and locate the AcroForm @\/Fields@
--- array, returning the xref offset, xref table, trailer dictionary,
--- decryptor, encryptor, and field references.
-loadAcroFormFields
-  :: ByteString
-  -> Either String (Int64, XRef, Map ByteString PDFValue, Decryptor, Encryptor, [PDFValue])
-loadAcroFormFields bs = do
+-- | What the functions that walk a document's form need to know about it.
+data Form = Form
+  { formXRefOffset :: !Int64                     -- ^ offset of the newest cross-reference section
+  , formXRef       :: XRef                       -- ^ the merged cross-reference table
+  , formTrailer    :: Map ByteString PDFValue    -- ^ the newest trailer dictionary
+  , formDecryptor  :: Decryptor
+  , formEncryptor  :: Encryptor
+  , formSize       :: !Int                       -- ^ the trailer's @\/Size@: one more than any object's number
+  , formAcroRef    :: !ObjRef                    -- ^ the AcroForm dictionary's object
+  , formAcroForm   :: Map ByteString PDFValue    -- ^ the AcroForm dictionary
+  , formFields     :: [PDFValue]                 -- ^ the entries of its @\/Fields@ array
+  }
+
+-- | Parse the PDF cross-reference sections and locate the AcroForm.
+loadAcroForm :: ByteString -> Either String Form
+loadAcroForm bs = do
   xrefOff         <- findXRefOffset bs
   (xref, trailer) <- parseXRefChain bs xrefOff
   (dec, enc)      <- buildDecryptor bs xref trailer
@@ -126,7 +159,10 @@ loadAcroFormFields bs = do
   acroRef         <- dictLookupRef "AcroForm" catalog
   acroForm        <- loadDict bs xref dec acroRef
   fieldsArr       <- loadArray bs xref dec "Fields" acroForm
-  return (xrefOff, xref, trailer, dec, enc, fieldsArr)
+  size            <- toInt =<< maybe (Left "/Size missing from trailer") Right (Map.lookup "Size" trailer)
+  Right Form { formXRefOffset = xrefOff, formXRef = xref, formTrailer = trailer
+             , formDecryptor = dec, formEncryptor = enc, formSize = size
+             , formAcroRef = acroRef, formAcroForm = acroForm, formFields = fieldsArr }
 
 -- ---------------------------------------------------------------------------
 -- Finding startxref
@@ -406,18 +442,17 @@ buildPathEntry bs xref dec prefix ref = do
 -- ---------------------------------------------------------------------------
 -- Collecting FDF leaf values
 
--- | Return all leaf (path, value) pairs from an FDF body.
-collectUpdates :: [Text] -> Field -> [(NonEmpty Text, Text)]
+-- | Return all leaf (path, content) pairs from an FDF body.  The content keeps
+-- the kind of the value, which decides whether 'fillPDF' writes a PDF name or
+-- a string.
+collectUpdates :: [Text] -> Field -> [(NonEmpty Text, FieldContent)]
 collectUpdates prefix Field { name = n, content = cont } =
   let path = if Text.null n then prefix else prefix ++ [n]
   in case cont of
-    FieldValue v     -> case NonEmpty.nonEmpty path of
-                          Nothing     -> []
-                          Just pathNE -> [(pathNE, v)]
-    FieldNameValue v -> case NonEmpty.nonEmpty path of
-                          Nothing     -> []
-                          Just pathNE -> [(pathNE, v)]
-    Children kids    -> concatMap (collectUpdates path) kids
+    Children kids -> concatMap (collectUpdates path) kids
+    leaf          -> case NonEmpty.nonEmpty path of
+                       Nothing     -> []
+                       Just pathNE -> [(pathNE, leaf)]
 
 -- ---------------------------------------------------------------------------
 -- helpers
@@ -476,10 +511,10 @@ readDecimal bs = case BSC.readInt bs of
 fieldLabels :: PDF -> Either String [Field]
 fieldLabels pdf = do
   let bs = source pdf
-  (_, xref, _trailer, dec, _enc, fieldsArr) <- loadAcroFormFields bs
-  let objLoader  = loadObject bs xref dec
-      pageLoader = loadPageStream bs xref dec
-  buildFieldLabels objLoader pageLoader fieldsArr
+  doc <- loadAcroForm bs
+  let objLoader  = loadObject bs (formXRef doc) (formDecryptor doc)
+      pageLoader = loadPageStream bs (formXRef doc) (formDecryptor doc)
+  buildFieldLabels objLoader pageLoader (formFields doc)
 
 -- | Load a page's decompressed content-stream bytes by page object number.
 loadPageStream :: ByteString -> XRef -> Decryptor -> Int -> Either String ByteString

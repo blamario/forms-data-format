@@ -15,8 +15,10 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Char8 as BSC
 import qualified Data.ByteString.Lazy as LBS
+import Data.Bits (shiftR)
 import Data.Char (intToDigit)
 import Data.Int (Int64)
+import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -24,8 +26,11 @@ import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import Data.Word (Word8)
 import Numeric (showFFloat)
+import qualified Codec.Compression.Zlib as Zlib
 
+import Text.FDF (FieldContent (..))
 import Text.FDF.PDF.Decrypt (Encryptor)
 import Text.FDF.PDF.Types
 
@@ -35,57 +40,218 @@ import Text.FDF.PDF.Types
 type UpdateAcc = Either String ([(ObjRef, Map ByteString PDFValue)], Int)
 
 -- | Add a modified field entry for one leaf-value update.
+--
+-- The update says both what the new value is and which of the two kinds it is:
+-- a 'FieldNameValue' is written as a PDF name (@\/V \/x@), a 'FieldValue' as a
+-- string (@\/V (x)@).  A check box or radio button holds a name, the one naming
+-- the appearance state to display; its 'FieldValue' equivalent is an empty value.
 applyUpdate
   :: Map (NonEmpty Text) (ObjRef, Map ByteString PDFValue)
   -> UpdateAcc
-  -> (NonEmpty Text, Text)
+  -> (NonEmpty Text, FieldContent)
   -> UpdateAcc
 applyUpdate _pathMap (Left err) _ = Left err
-applyUpdate pathMap (Right (objs, maxN)) (path, newVal) =
+applyUpdate pathMap (Right (objs, maxN)) (path, newContent) =
   case Map.lookup path pathMap of
     Nothing        -> Right (objs, maxN)  -- field not in PDF, skip
     Just (ref, d)  ->
-      -- Preserve the original /V type: name fields stay as PDFName, strings as PDFString.
-      let pdfVal = case Map.lookup "V" d of
-                     Just (PDFName _) -> PDFName (Text.encodeUtf8 newVal)
-                     _                -> PDFString (encodePDFStringValue newVal)
-      in if Map.lookup "V" d == Just pdfVal
+      let pdfVal = newPDFValue d newContent
+          newDict = setAppearanceState d pdfVal
+      in if unchanged d pdfVal
            then Right (objs, maxN)  -- already at the desired value; skip (idempotency)
-           else let newDict = Map.insert "V" pdfVal d
-                in Right ((ref, newDict) : objs, maxN)
+           else Right ((ref, Map.insert "V" pdfVal newDict) : objs, maxN)
+
+-- | The PDF value to store in @\/V@ for the given new content of the field
+-- whose current dictionary is @d@.
+--
+-- The kind of the update decides the type: a 'FieldNameValue' becomes a 'PDFName'
+-- and a 'FieldValue' a 'PDFString'.  (The field's type does not: an update
+-- produced by 'parsePDF' carries the kind the field's value had, so a check box
+-- whose value is the name @1@ asks for a name again.)
+newPDFValue :: Map ByteString PDFValue -> FieldContent -> PDFValue
+newPDFValue _ (FieldNameValue v) = PDFName (Text.encodeUtf8 v)
+newPDFValue _ (FieldValue v)     = PDFString (encodePDFStringValue v)
+newPDFValue d (Children _)       = fromMaybe PDFNull (Map.lookup "V" d)
+
+-- | Would storing @pdfVal@ in the field's @\/V@ leave the field as it is?
+--
+-- This is deliberately more than a byte comparison of @\/V@, because the same
+-- value has many spellings and a form may use any of them:
+--
+--   * a field with no @\/V@ at all holds the empty value, which is also what
+--     'parsePDF' reports for it;
+--   * the empty value may be stored as a UTF-16BE string consisting of just the
+--     BOM (@\\xFE\\xFF@), which Adobe LiveCycle writes.
+--
+-- Comparing raw bytes rewrote every such field on every fill.
+unchanged :: Map ByteString PDFValue -> PDFValue -> Bool
+unchanged d pdfVal =
+  case (Map.lookup "V" d, pdfVal) of
+    (Nothing,                 PDFString new) -> Text.null (decodePDFString new)
+    (Just (PDFString old),    PDFString new) -> decodePDFString old == decodePDFString new
+    (Just (PDFName old),      PDFName new)   -> old == new
+    (Just PDFNull,            PDFString new) -> Text.null (decodePDFString new)
+    _                                        -> False
+
+-- | Give the widget dictionary @d@ the appearance state that goes with its new
+-- value @pdfVal@, returning @d@ unchanged if it has none to set.
+--
+-- A check box or radio button shows the appearance stream named by its @\/AS@
+-- entry, /not/ whatever @\/V@ says; a viewer keeps displaying @\/AS \/Off@ after
+-- a mere change of @\/V@.  So for a button the state is set along with the
+-- value: the new value itself when it names one of the widget's normal
+-- appearance streams, and @\/Off@ for an empty value.
+setAppearanceState :: Map ByteString PDFValue -> PDFValue -> Map ByteString PDFValue
+setAppearanceState d pdfVal
+  | Map.lookup "FT" d == Just (PDFName "Btn") =
+      case pdfVal of
+        PDFName nm | nm `elem` normalAppearanceStates d -> Map.insert "AS" pdfVal d
+        PDFString s | Text.null (decodePDFString s)    -> Map.insert "AS" (PDFName "Off") d
+        _                                               -> d
+  | otherwise = d
+
+-- | The names of the normal appearance streams a widget offers, i.e. the keys
+-- of its @\/AP@ dictionary's @\/N@ entry.  @\/Off@ and the rest of the
+-- appearance dictionary may be stored as indirect references, which are
+-- followed one level.
+normalAppearanceStates :: Map ByteString PDFValue -> [ByteString]
+normalAppearanceStates d =
+  case Map.lookup "AP" d of
+    Just (PDFDict ap) -> case Map.lookup "N" ap of
+      Just (PDFDict n) -> Map.keys n
+      _                -> []
+    _                  -> []
+
+-- | Decode a raw PDF string (literal or hex) to 'Text'.
+-- Strings starting with a UTF-16BE BOM are decoded accordingly; otherwise
+-- Latin-1 (PDFDocEncoding) is assumed.
+decodePDFString :: ByteString -> Text
+decodePDFString bs
+  | "\xFE\xFF" `BS.isPrefixOf` bs = Text.decodeUtf16BE (BS.drop 2 bs)
+  | otherwise                      = Text.decodeLatin1 bs
 
 -- ---------------------------------------------------------------------------
 -- Incremental update writer
 
--- | Append new object versions and an updated xref/trailer to @pdfBytes@.
+-- | Append new object versions and an updated cross-reference section to
+-- @pdfBytes@.
+--
+-- The update is written in the same form as the cross-reference section it
+-- supersedes: a cross-reference /stream/ when @prevIsStream@ is set (PDF 1.5+),
+-- a traditional table otherwise.  Mixing the two is legal, but at least
+-- Ghostscript refuses to open a document whose original cross-reference stream
+-- is followed by a traditional table, and staying with one form keeps the
+-- document uniform.  A cross-reference stream is itself an indirect object, so
+-- the stream form needs the number of a free object slot for it (@newXrefObj@)
+-- and the trailer's @\/Size@ must grow accordingly.
 appendIncrementalUpdate
   :: Encryptor
   -> ByteString
   -> Int64                                           -- previous xref offset
+  -> Bool                                            -- is the previous xref a stream?
   -> Map ByteString PDFValue                         -- original trailer
   -> [(ObjRef, Map ByteString PDFValue)]             -- updated objects
   -> ByteString
-appendIncrementalUpdate enc pdfBytes prevXrefOff origTrailer updatedObjs =
+appendIncrementalUpdate enc pdfBytes prevXrefOff prevIsStream origTrailer updatedObjs =
   let baseLen  = fromIntegral (BS.length pdfBytes)
       -- Serialize each updated object and record its new offset.
       (objBlocks, offsets) = buildObjBlocks enc baseLen updatedObjs
-      -- Build new xref section.
-      newXrefOff           = baseLen + fromIntegral (LBS.length (BB.toLazyByteString (mconcat objBlocks)))
-      newXref              = buildXRefSection offsets
       -- Build new trailer.
       origSize = fromMaybe 0 $ do
                    PDFInt n <- Map.lookup "Size" origTrailer
                    return n
-      newSize  = origSize   -- we reuse old object numbers
-      newTrailer = buildTrailerSection newSize prevXrefOff origTrailer
   in LBS.toStrict $ BB.toLazyByteString $
-       BB.byteString pdfBytes
-       <> mconcat objBlocks
-       <> BB.byteString newXref
-       <> BB.byteString newTrailer
-       <> "startxref\n"
-       <> BB.int64Dec newXrefOff <> "\n"
-       <> "%%EOF\n"
+       if prevIsStream
+         then
+            -- The cross-reference stream is the next free object slot.  Its own
+            -- offset is known only once the objects before it are laid out.
+            let newXrefObj  = origSize
+                objsLen     = LBS.length (BB.toLazyByteString (mconcat objBlocks))
+                newXrefOff  = baseLen + fromIntegral objsLen
+                xrefObj     = buildXRefStreamObject newXrefObj newXrefOff (origSize + 1) prevXrefOff origTrailer offsets
+            in  BB.byteString pdfBytes
+                <> mconcat objBlocks
+                <> xrefObj
+                <> "startxref\n"
+                <> BB.int64Dec newXrefOff <> "\n"
+                <> "%%EOF\n"
+         else
+            let newXrefOff = baseLen + fromIntegral (LBS.length (BB.toLazyByteString (mconcat objBlocks)))
+                newXref     = buildXRefSection offsets
+                -- We reuse old object numbers, so /Size is unchanged.
+                newTrailer  = buildTrailerSection origSize prevXrefOff origTrailer
+            in  BB.byteString pdfBytes
+                <> mconcat objBlocks
+                <> BB.byteString newXref
+                <> BB.byteString newTrailer
+                <> "startxref\n"
+                <> BB.int64Dec newXrefOff <> "\n"
+                <> "%%EOF\n"
+
+-- | Build the cross-reference stream object that supersedes the previous
+-- cross-reference section: @N 0 obj << … >> stream … endstream endobj@.
+--
+-- Its dictionary doubles as the trailer, carrying the document-level entries of
+-- the original one.  The stream data lists every updated object plus the
+-- cross-reference stream object itself.  Per the specification (§7.6.2) the
+-- data of a cross-reference stream is /never/ encrypted, whatever the
+-- document's encryption; the object's strings (there are none but @\/ID@'s,
+-- which are not strings of this object) are left alone for the same reason.
+buildXRefStreamObject
+  :: Int            -- ^ object number of this cross-reference stream
+  -> Int64          -- ^ its offset in the file
+  -> Int            -- ^ new \/Size
+  -> Int64          -- ^ offset of the previous cross-reference section
+  -> Map ByteString PDFValue   -- ^ original trailer
+  -> [(ObjRef, Int64)]         -- ^ updated objects with their offsets
+  -> BB.Builder
+buildXRefStreamObject thisObj thisOff newSize prevOff origTrailer offsets =
+  let entries  = sortOn fst (map (\((n, _), off) -> (n, off)) offsets) <> [(thisObj, thisOff)]
+      sections = groupConsecutive entries
+      -- Each section is an ascending run of consecutive object numbers.
+      index    = concatMap sectionIndex sections
+      sectionIndex []           = []
+      sectionIndex grp@((n, _):_) = [PDFInt n, PDFInt (length grp)]
+      rows     = BS.concat
+        [ BS.pack (1 : word32BE off ++ [0, 0])   -- type 1 (in use), 4-byte offset, 2-byte generation 0
+        | (_, off) <- entries ]
+      dict = Map.fromList (trailerEntries newSize prevOff origTrailer) <>
+             Map.fromList
+               [ ("Type",    PDFName "XRef")
+               , ("W",       PDFArray [PDFInt 1, PDFInt 4, PDFInt 2])
+               , ("Index",   PDFArray index)
+               , ("Filter",  PDFName "FlateDecode")
+               ]
+      compressed = LBS.toStrict (Zlib.compress (LBS.fromStrict rows))
+      dict'      = Map.insert "Length" (PDFInt (BS.length compressed)) dict
+  in  BB.intDec thisObj <> " 0 obj\n"
+      <> serializeDict dict' <> "\n"
+      <> "stream\n"
+      <> BB.byteString compressed
+      <> "\nendstream\nendobj\n"
+
+word32BE :: Int64 -> [Word8]
+word32BE n = [fromIntegral (n `shiftR` s) | s <- [24, 16, 8, 0]]
+
+-- | The entries both forms of cross-reference section carry over from the
+-- original one, plus @\/Size@ and @\/Prev@.
+trailerEntries :: Int -> Int64 -> Map ByteString PDFValue -> [(ByteString, PDFValue)]
+trailerEntries size prevOff origTrailer =
+  [ ("Size", PDFInt size)
+  , ("Prev", PDFInt (fromIntegral prevOff))
+  ] <>
+  -- Carry over document-level entries from the original trailer.
+  -- /Encrypt and /ID must both be present when the source PDF is
+  -- encrypted: /Encrypt tells readers to decrypt the original body
+  -- objects (pages, fonts, etc.), and /ID is required by the
+  -- Standard Security Handler algorithm to derive the file key
+  -- (PDF spec §7.6.3.3 Algorithm 2).  Omitting either causes
+  -- readers to either prompt for a password or fail to read the
+  -- original page tree.
+  [ (k, v)
+  | k <- ["Root", "Info", "Encrypt", "ID"]
+  , Just v <- [Map.lookup k origTrailer]
+  ]
 
 -- | Serialize updated objects and return (BB blocks, (objRef, offset) list).
 buildObjBlocks
@@ -94,7 +260,7 @@ buildObjBlocks
   -> [(ObjRef, Map ByteString PDFValue)]
   -> ([BB.Builder], [(ObjRef, Int64)])
 buildObjBlocks enc startOff objs =
-  let go off [] = ([], [])
+  let go _ [] = ([], [])
       go off ((ref@(n,g), dict) : rest) =
         let block   = serializeObj n g (encryptPDFValues enc n g dict)
             blockBS = LBS.toStrict (BB.toLazyByteString block)
@@ -167,24 +333,23 @@ hexEncode = BS.concatMap
 buildXRefSection :: [(ObjRef, Int64)] -> ByteString
 buildXRefSection [] = ""
 buildXRefSection offsets =
-  let entries = map (\((n, _), off) -> (n, off)) offsets
-      sorted  = Map.toAscList $
-                  foldl' (\m (n, off) -> Map.insert n off m) Map.empty entries
+  let sorted  = sortOn fst (map (\((n, _), off) -> (n, off)) offsets)
   in BSC.pack $ "xref\n" <> concatMap renderSubsection (groupConsecutive sorted)
   where
-    renderSubsection [] = ""
     renderSubsection grp@((n, _) : _) =
       show n <> " " <> show (length grp) <> "\n"
         <> concatMap (\(_, off) -> padDec10 off <> " 00000 n\r\n") grp
+    renderSubsection [] = ""
 
-    groupConsecutive :: [(Int, Int64)] -> [[(Int, Int64)]]
-    groupConsecutive [] = []
-    groupConsecutive [x] = [[x]]
-    groupConsecutive (x@(n1, _) : rest@((n2, _) : _))
-      | n2 == n1 + 1 = case groupConsecutive rest of
-                         []          -> [[x]]
-                         (grp : grps) -> (x : grp) : grps
-      | otherwise    = [x] : groupConsecutive rest
+-- | Group object numbers with their offsets into runs of consecutive numbers.
+groupConsecutive :: [(Int, Int64)] -> [[(Int, Int64)]]
+groupConsecutive [] = []
+groupConsecutive [x] = [[x]]
+groupConsecutive (x@(n1, _) : rest@((n2, _) : _))
+  | n2 == n1 + 1 = case groupConsecutive rest of
+                     []          -> [[x]]
+                     (grp : grps) -> (x : grp) : grps
+  | otherwise    = [x] : groupConsecutive rest
 
 padDec10 :: Int64 -> String
 padDec10 n = let s = show n in replicate (10 - length s) '0' <> s
@@ -196,24 +361,8 @@ buildTrailerSection
   -> Map ByteString PDFValue
   -> ByteString
 buildTrailerSection size prevOff origTrailer =
-  let td = Map.fromList $
-              [ ("Size", PDFInt size)
-              , ("Prev", PDFInt (fromIntegral prevOff))
-              ] <>
-              -- Carry over document-level entries from the original trailer.
-              -- /Encrypt and /ID must both be present when the source PDF is
-              -- encrypted: /Encrypt tells readers to decrypt the original body
-              -- objects (pages, fonts, etc.), and /ID is required by the
-              -- Standard Security Handler algorithm to derive the file key
-              -- (PDF spec §7.6.3.3 Algorithm 2).  Omitting either causes
-              -- readers to either prompt for a password or fail to read the
-              -- original page tree.
-              [ (k, v)
-              | k <- ["Root", "Info", "Encrypt", "ID"]
-              , Just v <- [Map.lookup k origTrailer]
-              ]
-  in LBS.toStrict $ BB.toLazyByteString $
-       "trailer\n" <> serializeDict td <> "\n"
+  LBS.toStrict $ BB.toLazyByteString $
+    "trailer\n" <> serializeDict (Map.fromList (trailerEntries size prevOff origTrailer)) <> "\n"
 
 -- | Encrypt all 'PDFString' leaf values in a dictionary using the given
 -- 'Encryptor' (for a specific object number and generation number).

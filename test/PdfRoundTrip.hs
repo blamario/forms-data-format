@@ -3,12 +3,14 @@
 module Main (main) where
 
 import Control.Monad (unless)
+import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef (IORef, newIORef, modifyIORef, readIORef)
-import Data.List (foldl', isPrefixOf)
+import Data.List (foldl', isPrefixOf, sort)
 import Data.Maybe (listToMaybe)
 import System.Exit (exitFailure, exitSuccess)
+import Data.Word (Word8)
 
 import Text.FDF (FDF (..), Field (..), FieldContent (..))
 import qualified Text.FDF as FDF
@@ -95,6 +97,69 @@ noFieldsPDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"
   , "<< /Type /Pages /Kids [] /Count 0 >>"
   , "<< /Fields [] >>"
+  ]
+
+-- | A PDF with a text field and a check box, laid out the way Adobe LiveCycle
+-- writes forms: neither field has a @\/V@ until it is filled, so each holds the
+-- empty value.  The check box has one \"on\" appearance stream, named @1@,
+-- besides @Off@, and is off.  The AcroForm carries XFA packets.
+formPDF :: BS.ByteString
+formPDF = makePDF
+  [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
+  , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 4 0 R 6 0 R ] >>"
+  , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /Rect [100 700 400 720] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+  , "<< /Fields [ 4 0 R 6 0 R ] /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA 8 0 R >>"
+  , "<< /Type /Annot /Subtype /Widget /FT /Btn /T (CheckBox1) /AS /Off /Rect [100 650 120 670] /P 3 0 R"
+    <> " /AP << /N << /1 9 0 R /Off 10 0 R >> >> >>"
+  , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  , "<< /Length 20 >>\nstream\n<xdp>fake</xdp>\nendstream"
+  , appearanceStream, appearanceStream
+  ]
+
+appearanceStream :: BS.ByteString
+appearanceStream = "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 8 /Resources << >> >>\nstream\nq Q q Q\nendstream"
+
+-- | The document layout of 'makePDF', but with its cross-reference written as
+-- a cross-reference /stream/ (PDF 1.5+) instead of a traditional table.
+--
+-- The stream is left uncompressed (it has no @\/Filter@), which the
+-- specification allows.  Its object takes the slot after the last of
+-- @contents@.  Whether a document is encrypted makes no difference to how an
+-- incremental update is written, so an unencrypted one is enough to exercise
+-- that path.
+makeXRefStreamPDF :: [BS.ByteString] -> BS.ByteString
+makeXRefStreamPDF contents =
+  let header    = "%PDF-1.5\n"
+      xrefObj   = length contents + 1
+      (body, offsets) = foldl' addObj (header, []) (zip [1 ..] contents)
+      xrefOff   = BS.length body
+      -- one 7-byte row per object slot: type, 4-byte offset, 2-byte generation
+      row i | i == 0         = BS.pack (0 : words32 0 ++ [0xFF, 0xFF])        -- object 0 is free
+            | i < xrefObj    = BS.pack (1 : words32 (offsets !! (i - 1)) ++ [0, 0])
+            | otherwise      = BS.pack (1 : words32 xrefOff ++ [0, 0])        -- the stream itself
+      rows      = BS.concat (map row [0 .. xrefObj])
+      streamObj = BSC.pack (show xrefObj <> " 0 obj\n<< /Type /XRef /Size " <> show (xrefObj + 1)
+                            <> " /Root 1 0 R /W [1 4 2] /Length ")
+                    <> BSC.pack (show (BS.length rows)) <> " >>\nstream\n"
+                    <> rows <> "\nendstream\nendobj\n"
+  in body <> streamObj <> "startxref\n" <> BSC.pack (show xrefOff) <> "\n%%EOF\n"
+  where
+    addObj (acc, offs) (n, content) =
+      let objBS = BSC.pack (show (n :: Int) <> " 0 obj\n") <> content <> "\nendobj\n"
+      in (acc <> objBS, offs ++ [BS.length acc])
+    words32 :: Int -> [Word8]
+    words32 n = [fromIntegral (n `shiftR` s) | s <- [24, 16, 8, 0]]
+
+-- | Like 'simplePDF', with its cross-reference written as a stream.
+xrefStreamPDF :: BS.ByteString
+xrefStreamPDF = makeXRefStreamPDF
+  [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
+  , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R ] >>"
+  , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
+  , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /V (Hello) /Rect [100 700 400 720] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
   ]
 
 -- | A PDF with page content stream text that labels form fields.
@@ -348,6 +413,172 @@ testFillIdempotent ref =
                  assertM ref "fillPDF should be idempotent (same bytes on second call)" $
                    serializePDF filled1 == serializePDF filled2
 
+-- | The bytes 'fillPDF' appends to a document, i.e. its incremental update.
+appendedBy :: BS.ByteString -> PDF -> BS.ByteString
+appendedBy original filled = BS.drop (BS.length original) (serializePDF filled)
+
+-- | The first line of the update that starts with @prefix@.
+lineStarting :: BS.ByteString -> BS.ByteString -> Maybe BS.ByteString
+lineStarting prefix update = listToMaybe (filter (prefix `BS.isPrefixOf`) (BSC.lines update))
+
+-- | The content of the field of the given name in a filled form, or 'Nothing'
+-- if the form has no such field.
+contentOf n filled = listToMaybe [content k | k <- childrenOf (formContent filled), name k == n]
+
+-- | Filling a document with the values it already holds must leave it exactly
+-- as it is: not one byte appended.
+--
+-- 'parsePDF' reports a field that has no @\/V@ as holding the empty value, so
+-- feeding a document's own form back to 'fillPDF' asks every such field to be
+-- set to @\"\"@.  That is not a change.  (A form made with Adobe LiveCycle has
+-- no @\/V@ for any field until it is filled.)
+testFillUnchangedLeavesBytes :: FailRef -> IO ()
+testFillUnchangedLeavesBytes ref =
+  case parsePDF formPDF >>= \pdf -> (,) pdf <$> fillPDF (form pdf) pdf of
+    Left err        -> modifyIORef ref (("fillPDF with its own form: " <> err) :)
+    Right (pdf, again) -> do
+      assertM ref "the fixture's fields hold the empty value, as on a LiveCycle form" $
+        contentOf "TextField1" pdf == Just (FieldValue "") && contentOf "CheckBox1" pdf == Just (FieldValue "")
+      assertM ref "fillPDF with the form's own values must append nothing" $
+        serializePDF again == formPDF
+
+-- | An empty value spelled as a UTF-16BE string of just the BOM, the way Adobe
+-- LiveCycle writes it, is the empty value: asking for @\"\"@ leaves it alone.
+testFillBOMOnlyEmptyUnchanged :: FailRef -> IO ()
+testFillBOMOnlyEmptyUnchanged ref =
+  let pdf = makePDF
+        [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"
+        , "<< /Type /Pages /Kids [ 5 0 R ] /Count 1 >>"
+        , "<< /Fields [ 5 0 R ] >>"
+        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 5 0 R ] >>"
+        -- /V is the two-byte string FE FF, written with octal escapes.
+        , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (BOM) /V (\\376\\377) /Rect [100 700 400 720] /DA (/Helv 12 Tf 0 g) >>"
+        ]
+      fdf = makeFillFDF Field { name = "BOM", content = FieldValue "" }
+  in case parsePDF pdf of
+       Left err     -> modifyIORef ref (("parsePDF BOM PDF: " <> err) :)
+       Right parsed ->
+         case fillPDF fdf parsed of
+           Left err       -> modifyIORef ref (("fillPDF BOM: " <> err) :)
+           Right filled   -> assertM ref "an empty value stored as a BOM-only string must not be rewritten" $
+                              serializePDF filled == pdf
+
+-- | A change is written, and only the fields that change: here the text field
+-- and, along with it, the AcroForm.  The check box, which has no @\/V@ and is
+-- asked for the empty value, is not written.
+testFillWritesOnlyChangedFields :: FailRef -> IO ()
+testFillWritesOnlyChangedFields ref =
+  let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "World" }
+  in case parsePDF formPDF of
+       Left err     -> modifyIORef ref (("parsePDF formPDF: " <> err) :)
+       Right pdf    ->
+         case fillPDF fdf pdf of
+           Left err     -> modifyIORef ref (("fillPDF formPDF: " <> err) :)
+           Right filled -> do
+             let update = appendedBy formPDF filled
+                 -- every object header at the start of a line in the update
+                 objects = sort [BSC.take (8 :: Int) l | l <- BSC.lines update, " obj\n" `BSC.isSuffixOf` (l <> "\n")]
+             assertM ref "the text field (object 4) is rewritten" ("4 0 obj" `elem` objects)
+             assertM ref "with the new value, as a string" (lineStarting "/V " update == Just "/V (World)")
+             assertM ref "the AcroForm (object 5) is rewritten along with it" ("5 0 obj" `elem` objects)
+             assertM ref "and nothing else is" (objects == ["4 0 obj", "5 0 obj"])
+             assertM ref "the filled form holds the new value" (contentOf "TextField1" filled == Just (FieldValue "World"))
+
+-- | A name value is written as a PDF name whatever the field's value was, and
+-- a check box's appearance state follows its value so that the box is shown
+-- ticked: the new @\/V@ is the name of the widget's own \"on\" appearance.
+testFillCheckBox :: FailRef -> IO ()
+testFillCheckBox ref =
+  let fdf = makeFillFDF Field { name = "CheckBox1", content = FieldNameValue "1" }
+  in case parsePDF formPDF of
+       Left err     -> modifyIORef ref (("parsePDF formPDF: " <> err) :)
+       Right pdf    ->
+         case fillPDF fdf pdf of
+           Left err     -> modifyIORef ref (("fillPDF formPDF: " <> err) :)
+           Right filled -> do
+             let update = appendedBy formPDF filled
+             assertM ref "the check box (object 6) is rewritten" ("6 0 obj" `BS.isInfixOf` update)
+             assertM ref "the check box's value is the name 1, not the string \"1\"" (lineStarting "/V " update == Just "/V /1")
+             assertM ref "the check box's appearance state becomes 1, not Off" (lineStarting "/AS " update == Just "/AS /1")
+             assertM ref "the filled form reports the name value" (contentOf "CheckBox1" filled == Just (FieldNameValue "1"))
+             assertM ref "the text field is left alone" (not ("/T (TextField1)" `BS.isInfixOf` update))
+
+-- | A value that does not name one of the check box's appearance streams is
+-- stored as a name, but is not made the appearance state: there is no
+-- appearance to show for it.
+testFillCheckBoxUnknownState :: FailRef -> IO ()
+testFillCheckBoxUnknownState ref =
+  let fdf = makeFillFDF Field { name = "CheckBox1", content = FieldNameValue "2" }
+  in case parsePDF formPDF >>= fillPDF fdf of
+       Left err      -> modifyIORef ref (("fillPDF formPDF: " <> err) :)
+       Right filled -> do
+         let update = appendedBy formPDF filled
+         assertM ref "the value 2 is stored as a name, not a string" (lineStarting "/V " update == Just "/V /2")
+         assertM ref "the appearance state stays Off, 2 being no appearance of this box" (lineStarting "/AS " update == Just "/AS /Off")
+         assertM ref "it does not become 2" (lineStarting "/AS " update /= Just "/AS /2")
+
+-- | Along with the fields, a new version of the AcroForm is written that has
+-- viewers regenerate appearances and no longer carries the XFA packets.
+testFillRewritesAcroForm :: FailRef -> IO ()
+testFillRewritesAcroForm ref =
+  let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "World" }
+  in case parsePDF formPDF >>= fillPDF fdf of
+       Left err      -> modifyIORef ref (("fillPDF formPDF: " <> err) :)
+       Right filled -> do
+         let update = appendedBy formPDF filled
+             -- The AcroForm is object 5, and it comes first in the update.
+             acro = fst (BS.breakSubstring "endobj" update)
+         assertM ref "the AcroForm is rewritten, and comes first" (BS.isPrefixOf "5 0 obj\n<<" update)
+         assertM ref "it asks for appearances to be regenerated" (lineStarting "/NeedAppearances " acro == Just "/NeedAppearances true")
+         assertM ref "it no longer carries /XFA" (not ("/XFA" `BS.isInfixOf` acro))
+         assertM ref "it keeps its other entries" (all (`BS.isInfixOf` acro) ["/DR <<", "/Fields [", "/DA "])
+         -- The XFA packets are merely left unreferenced; their object stays.
+         assertM ref "the XFA object is still in the document" (BS.length (serializePDF filled) > BS.length formPDF)
+
+-- | The incremental update takes the form of the cross-reference section it
+-- supersedes: a stream after a stream, a table after a table.
+testXRefFormFollowsDocument :: FailRef -> IO ()
+testXRefFormFollowsDocument ref =
+  let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "World" }
+  in do
+    case parsePDF xrefStreamPDF of
+      Left err     -> modifyIORef ref (("parsePDF xrefStreamPDF: " <> err) :)
+      Right pdf    -> do
+        assertM ref "the fixture's cross-reference is a stream" ("/Type /XRef" `BS.isInfixOf` xrefStreamPDF)
+        case fillPDF fdf pdf of
+          Left err     -> modifyIORef ref (("fillPDF xrefStreamPDF: " <> err) :)
+          Right filled -> do
+            let update = appendedBy xrefStreamPDF filled
+            assertM ref "the update's cross-reference is a stream too" ("/Type /XRef" `BS.isInfixOf` update)
+            assertM ref "and not a table" (not ("\nxref\n" `BS.isInfixOf` update))
+            -- The fixture's stream is object 7 with /Size 8; the update needs a
+            -- slot of its own, the next free one, so its stream is object 8.
+            assertM ref "the update's stream takes the next free slot, object 8" ("8 0 obj\n" `BS.isInfixOf` update)
+            assertM ref "so /Size grows from 8 to 9" ("/Size 9" `BS.isInfixOf` update)
+            -- The rewritten objects, 5 (the AcroForm) and 6 (the field), are one
+            -- run of consecutive numbers; the stream itself, 8, is another.
+            assertM ref "the stream lists objects 5–6 and itself" ("/Index [5 2 8 1 ]" `BS.isInfixOf` update)
+            assertM ref "it points back at the previous section" ("/Prev " `BS.isInfixOf` update)
+            assertM ref "the value survives our own reading of the stream" $
+              formContent filled == FieldValue "World"
+    case parsePDF simplePDF >>= fillPDF fdf of
+      Left err    -> modifyIORef ref (("fillPDF simplePDF: " <> err) :)
+      Right filled -> do
+        let update = appendedBy simplePDF filled
+        assertM ref "after a table, the update is a table" ("\nxref\n" `BS.isInfixOf` update && "trailer" `BS.isInfixOf` update)
+        assertM ref "and not a stream" (not ("/Type /XRef" `BS.isInfixOf` update))
+
+-- | A document whose cross-reference is a stream can be filled again: each
+-- update supersedes the previous section, and the chain stays readable.
+testFillXRefStreamTwice :: FailRef -> IO ()
+testFillXRefStreamTwice ref =
+  let first  = makeFillFDF Field { name = "TextField1", content = FieldValue "Once" }
+      second = makeFillFDF Field { name = "TextField1", content = FieldValue "Twice" }
+  in case parsePDF xrefStreamPDF >>= fillPDF first >>= fillPDF second of
+       Left err    -> modifyIORef ref (("fillPDF twice: " <> err) :)
+       Right twice ->
+         assertM ref "the second value is the one held" (formContent twice == FieldValue "Twice")
+
 -- | Parsing a PDF with no form fields should succeed with an empty form.
 testParseNoFields :: FailRef -> IO ()
 testParseNoFields ref =
@@ -441,6 +672,14 @@ main = do
   run "FDF UTF-16BE round-trip with parens"  testFdfUtf16RoundTrip
   run "name/string value serialization"      testFieldNameValueSerialization
   run "mapWithKey value kind"                testMapWithKeyValueKind
+  run "unchanged values leave the bytes"     testFillUnchangedLeavesBytes
+  run "BOM-only empty value is unchanged"    testFillBOMOnlyEmptyUnchanged
+  run "only changed fields are written"      testFillWritesOnlyChangedFields
+  run "check box: name value and /AS"        testFillCheckBox
+  run "check box: unknown state keeps /AS"   testFillCheckBoxUnknownState
+  run "AcroForm rewritten (appearances, XFA)" testFillRewritesAcroForm
+  run "xref form follows the document"       testXRefFormFollowsDocument
+  run "xref-stream document filled twice"    testFillXRefStreamTwice
   failures <- readIORef failRef
   if null failures
     then do

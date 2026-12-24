@@ -7,8 +7,8 @@ import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef (IORef, newIORef, modifyIORef, readIORef)
-import Data.List (foldl', isPrefixOf, sort)
-import Data.Maybe (listToMaybe)
+import Data.List (elemIndex, foldl', isPrefixOf, sort)
+import Data.Maybe (fromJust, listToMaybe)
 import System.Exit (exitFailure, exitSuccess)
 import Data.Word (Word8)
 
@@ -148,8 +148,59 @@ makeXRefStreamPDF contents =
     addObj (acc, offs) (n, content) =
       let objBS = BSC.pack (show (n :: Int) <> " 0 obj\n") <> content <> "\nendobj\n"
       in (acc <> objBS, offs ++ [BS.length acc])
-    words32 :: Int -> [Word8]
-    words32 n = [fromIntegral (n `shiftR` s) | s <- [24, 16, 8, 0]]
+
+-- | An offset as a 4-byte big-endian byte string, the second field of a
+-- cross-reference stream's @\/W [1 4 2]@ rows.
+words32 :: Int -> [Word8]
+words32 n = [fromIntegral (n `shiftR` s) | s <- [24, 16, 8, 0]]
+
+-- | An offset in the ten-digit field of a traditional cross-reference entry.
+pad10 :: Int -> BS.ByteString
+pad10 n = BSC.pack (replicate (10 - length s) '0' <> s)
+  where s = show n
+
+-- | A hybrid-reference document (§7.5.8.4): its newest cross-reference section
+-- is a traditional table whose trailer also has @\/XRefStm@, pointing at a
+-- cross-reference stream.  The two field objects are located only in the
+-- stream — the classic table lists them as free — which is how Adobe Acrobat
+-- writes such documents for backward compatibility with readers that know
+-- only tables.
+hybridPDF :: BS.ByteString
+hybridPDF =
+  let contents =
+        [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"                                -- 1
+        , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"                                      -- 2
+        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R 8 0 R ] >>"  -- 3
+        , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"                           -- 4
+        , "<< /Fields [ 6 0 R 8 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"                  -- 5
+        , widget 700 720 "TextField1" "Hello"                                                -- 6, stream-only
+        , widget 650 670 "StreamOnly" "SO"                                                   -- 8, stream-only
+        ]
+      numbers = [1, 2, 3, 4, 5, 6, 8 :: Int]
+      (body, offsets) = foldl' addObj ("%PDF-1.5\n", []) (zip numbers contents)
+      offsetOf n = offsets !! (fromJust (n `elemIndex` numbers))
+      streamObj  = 7                                            -- the cross-reference stream
+      streamOff  = BS.length body
+      -- the stream locates exactly the two objects the table marks free
+      rows       = BS.concat [BS.pack (1 : words32 (offsetOf n) ++ [0, 0]) | n <- [6, 8]]
+      stream     = BSC.pack (show streamObj <> " 0 obj\n<< /Type /XRef /Size 9 /Root 1 0 R /W [1 4 2] /Index [6 1 8 1] /Length ")
+                     <> BSC.pack (show (BS.length rows)) <> " >>\nstream\n"
+                     <> rows <> "\nendstream\nendobj\n"
+      tableOff   = BS.length body + BS.length stream
+      entry i | i `elem` [0, 6, 8] = pad10 0 <> " 65535 f\r\n"   -- object 0 and the stream-only objects are free
+              | i == streamObj     = pad10 streamOff <> " 00000 n\r\n"
+              | otherwise          = pad10 (offsetOf i) <> " 00000 n\r\n"
+      table      = "xref\n0 9\n" <> BS.concat (map entry [0 .. 8])
+      trailer    = "trailer\n<< /Size 9 /Root 1 0 R /XRefStm " <> BSC.pack (show streamOff)
+                    <> " >>\nstartxref\n" <> BSC.pack (show tableOff) <> "\n%%EOF\n"
+  in body <> stream <> table <> trailer
+  where
+    widget top bottom n v = "<< /Type /Annot /Subtype /Widget /FT /Tx /T (" <> n <> ") /V (" <> v
+                            <> ") /Rect [100 " <> BSC.pack (show top) <> " 400 " <> BSC.pack (show bottom)
+                            <> "] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+    addObj (acc, offs) (n, content) =
+      let objBS = BSC.pack (show (n :: Int) <> " 0 obj\n") <> content <> "\nendobj\n"
+      in (acc <> objBS, offs ++ [BS.length acc])
 
 -- | Like 'simplePDF', with its cross-reference written as a stream.
 xrefStreamPDF :: BS.ByteString
@@ -658,6 +709,30 @@ testOctalEscapedLabel ref =
                      content f == FieldValue "AB1"
             _   -> modifyIORef ref ("fieldLabels: Octal field not found" :)
 
+-- | An incremental update to a hybrid-reference document carries @\/XRefStm@
+-- into its trailer: the newest trailer describes the same kind of document as
+-- the one it supersedes, so readers that start from it alone still find the
+-- objects located only in the cross-reference stream.  (Regression: the
+-- carried-over trailer entries used to be @/Root /Info /Encrypt /ID@ only.)
+testHybridTrailerCarriesXRefStm :: FailRef -> IO ()
+testHybridTrailerCarriesXRefStm ref =
+  let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "World" }
+  in case parsePDF hybridPDF of
+       Left err  -> modifyIORef ref (("parsePDF hybridPDF: " <> err) :)
+       Right pdf -> do
+         assertM ref "the fixture is hybrid: a table trailer with /XRefStm and free entries" $
+           "/XRefStm" `BS.isInfixOf` hybridPDF && " 65535 f" `BS.isInfixOf` hybridPDF
+         assertM ref "the reader finds the stream-only fields through /XRefStm" $
+           contentOf "TextField1" pdf == Just (FieldValue "Hello") && contentOf "StreamOnly" pdf == Just (FieldValue "SO")
+         case fillPDF fdf pdf of
+           Left err     -> modifyIORef ref (("fillPDF hybridPDF: " <> err) :)
+           Right filled -> do
+             let update = appendedBy hybridPDF filled
+             assertM ref "the update is a table, as the superseded section was" ("\nxref\n" `BS.isInfixOf` update && "trailer" `BS.isInfixOf` update)
+             assertM ref "its trailer carries /XRefStm over" ("/XRefStm" `BS.isInfixOf` update)
+             assertM ref "the filled value survives" (contentOf "TextField1" filled == Just (FieldValue "World"))
+             assertM ref "the untouched stream-only field survives too" (contentOf "StreamOnly" filled == Just (FieldValue "SO"))
+
 -- | fieldLabels on a PDF with no form fields should return an empty list.
 testFieldLabelsNoFields :: FailRef -> IO ()
 testFieldLabelsNoFields ref =
@@ -717,6 +792,7 @@ main = do
   run "AcroForm rewritten (appearances, XFA)" testFillRewritesAcroForm
   run "xref form follows the document"       testXRefFormFollowsDocument
   run "xref-stream document filled twice"    testFillXRefStreamTwice
+  run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
   failures <- readIORef failRef
   if null failures
     then do

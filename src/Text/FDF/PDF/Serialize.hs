@@ -248,8 +248,13 @@ trailerEntries size prevOff origTrailer =
   -- (PDF spec §7.6.3.3 Algorithm 2).  Omitting either causes
   -- readers to either prompt for a password or fail to read the
   -- original page tree.
+  --
+  -- /XRefStm keeps hybrid-reference documents hybrid (§7.5.8.4): the
+  -- classic table of such a document marks objects as free whose real
+  -- locations the referenced cross-reference stream holds, so a reader
+  -- that starts from the newest trailer alone needs it to find them.
   [ (k, v)
-  | k <- ["Root", "Info", "Encrypt", "ID"]
+  | k <- ["Root", "Info", "Encrypt", "ID", "XRefStm"]
   , Just v <- [Map.lookup k origTrailer]
   ]
 

@@ -18,6 +18,10 @@
   and without `/XFA`, so that viewers generate the appearance streams of the
   changed fields from their values rather than drawing the stale ones, and do
   not prefer the stale XFA data over the written values.
+* The incremental update's trailer carries `/XRefStm` over from the previous
+  one, so a hybrid-reference document (§7.5.8.4) stays hybrid and readers
+  that start from the newest trailer alone still find the objects located
+  only in its cross-reference stream.
 
 ## 0.4 -- 2026-03-18
 

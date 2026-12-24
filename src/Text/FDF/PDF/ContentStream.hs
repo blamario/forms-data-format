@@ -246,10 +246,12 @@ parseLiteralString bs depth = go bs depth []
                        '('  -> go rest2 d (fromIntegral (fromEnum '(')  : acc)
                        ')'  -> go rest2 d (fromIntegral (fromEnum ')')  : acc)
                        _ | c2 >= '0' && c2 <= '7' ->
+                             -- 1–3 octal digits, the first of which is c2.
                              let (octs, _) = BSC.span (\c -> c >= '0' && c <= '7') (BS.tail inp)
                                  octStr = BS.take 3 octs
                                  val = BSC.foldl' (\a c -> a * 8 + fromIntegral (fromEnum c - fromEnum '0')) 0 octStr
-                                 remaining = BS.drop (BS.length octStr) inp
+                                 -- Consume the backslash as well as the digits.
+                                 remaining = BS.drop (1 + BS.length octStr) inp
                              in go remaining d (fromIntegral (val :: Int) : acc)
                          | otherwise -> go rest2 d (fromIntegral (fromEnum c2) : acc)
                | otherwise -> go (BS.tail inp) d acc

@@ -181,6 +181,25 @@ labelledPDF =
     , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Email) /V () /Rect [100 630 400 645] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
     ]
 
+-- | Like 'labelledPDF', but the label is drawn with octal escapes, the way
+-- generators spell characters outside their output encoding: @(\101\102\61)@,
+-- that is @A@, @B@ and @1@.  One escape has three digits, one has two, and two
+-- of them are adjacent.
+octalLabelPDF :: BS.ByteString
+octalLabelPDF =
+  let streamData = "BT\n/Helv 12 Tf\n1 0 0 1 100 750 Tm\n(\\101\\102\\61) Tj\nET"
+      streamObj  = "<< /Length " <> BSC.pack (show (BS.length streamData))
+                    <> " >>\nstream\n" <> streamData <> "\nendstream"
+  in makePDF
+    [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>"
+    , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+    , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [ 7 0 R ] /Resources << /Font << /Helv 5 0 R >> >> >>"
+    , streamObj
+    , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    , "<< /Fields [ 7 0 R ] /DR << /Font << /Helv 5 0 R >> >> >>"
+    , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Octal) /V () /Rect [100 730 400 745] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+    ]
+
 -- ---------------------------------------------------------------------------
 -- Test runner
 
@@ -622,6 +641,23 @@ testFieldLabels ref =
                      content f == FieldValue "Email:"
             _   -> modifyIORef ref ("fieldLabels: Email field not found" :)
 
+-- | A label drawn with octal escapes decodes to the characters the escapes
+-- denote.  Regression for an off-by-one in the escape's consumed length, which
+-- re-read the last octal digit as a literal character: @(\101\102)@ came out
+-- as @A1B2@ instead of @AB@.
+testOctalEscapedLabel :: FailRef -> IO ()
+testOctalEscapedLabel ref =
+  case parsePDF octalLabelPDF of
+    Left err  -> modifyIORef ref (("parsePDF octalLabelPDF: " <> err) :)
+    Right pdf ->
+      case fieldLabels pdf of
+        Left err -> modifyIORef ref (("fieldLabels: " <> err) :)
+        Right fields ->
+          case [f | f <- fields, name f == "Octal"] of
+            [f] -> assertM ref "the octal-escaped label should decode to AB1, without the digits repeated" $
+                     content f == FieldValue "AB1"
+            _   -> modifyIORef ref ("fieldLabels: Octal field not found" :)
+
 -- | fieldLabels on a PDF with no form fields should return an empty list.
 testFieldLabelsNoFields :: FailRef -> IO ()
 testFieldLabelsNoFields ref =
@@ -668,6 +704,7 @@ main = do
   run "binary bytes in literal string"        testBinaryStringParse
   run "fillPDF is idempotent"                testFillIdempotent
   run "fieldLabels maps text to fields"      testFieldLabels
+  run "octal-escaped label decodes"          testOctalEscapedLabel
   run "fieldLabels on no-field PDF"          testFieldLabelsNoFields
   run "FDF UTF-16BE round-trip with parens"  testFdfUtf16RoundTrip
   run "name/string value serialization"      testFieldNameValueSerialization

@@ -22,6 +22,11 @@
   one, so a hybrid-reference document (§7.5.8.4) stays hybrid and readers
   that start from the newest trailer alone still find the objects located
   only in its cross-reference stream.
+* The `/Encrypt` dictionary is validated before a key is derived: an
+  unsupported revision (`/V 5` with `/R 5`, AES-256, or `/V 2` with `/R 3`,
+  RC4) or an unsupported crypt filter is now rejected with an explicit
+  message instead of being decrypted with a revision-4 key, which silently
+  produced garbage.
 
 ## 0.4 -- 2026-03-18
 

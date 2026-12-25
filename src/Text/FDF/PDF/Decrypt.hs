@@ -35,8 +35,10 @@ noDecrypt _ _ bs = Right bs
 
 -- | Build a 'Decryptor' and matching 'Encryptor' from the trailer dictionary.
 -- Returns 'noDecrypt' / 'noEncrypt' for unencrypted PDFs.
--- Only the Standard Security Handler with @\/V 4@ \/ @\/R ≥ 3@ (AES-128-CBC)
--- and an empty user password is currently supported.
+-- Only the Standard Security Handler with @\/V 4@ \/ @\/R 4@ and @\/AESV2@
+-- crypt filters (AES-128-CBC) and an empty user password is supported;
+-- anything else is rejected with a clear message rather than silently
+-- decrypted with a key derived the wrong way.
 buildDecryptor
   :: ByteString
   -> XRef
@@ -52,6 +54,11 @@ buildDecryptor bs xref trailer =
     _ -> Left "Invalid /Encrypt entry in trailer"
 
 -- | Build a 'Decryptor' and 'Encryptor' from a parsed /Encrypt dictionary.
+--
+-- The dictionary is validated before any key is derived: an unsupported
+-- revision (@\/V 5 \/\/ \/R 5@, AES-256, or @\/V 2 \/\/ \/R 3@, RC4) or an
+-- unsupported crypt filter would otherwise get a key derived the R4 way and
+-- produce garbage decryptions instead of an error.
 buildDecryptorFromDict
   :: Map ByteString PDFValue
   -> Map ByteString PDFValue
@@ -61,12 +68,46 @@ buildDecryptorFromDict encDict trailer = do
     Just (PDFName "Standard") -> return ()
     Just f -> Left ("Unsupported encryption filter: " <> show f)
     Nothing -> Left "Encrypt dict missing /Filter"
+  v <- revision "V"
+  r <- revision "R"
+  case (v, r) of
+    (4, 4) -> return ()
+    _      -> Left ("Unsupported encryption revision: /V " <> show v <> ", /R " <> show r
+                    <> " (this library supports only /V 4 with /R 4, AES-128)")
+  -- The streams and the strings must both be routed through an /AESV2 crypt
+  -- filter; this module implements no other cipher.
+  cf <- case Map.lookup "CF" encDict of
+          Just (PDFDict cf) -> Right cf
+          Just c            -> Left ("/CF has an unexpected value: " <> show c)
+          Nothing           -> Left "Encrypt dict missing /CF"
+  mapM_ (aesv2CryptFilter cf) ["StmF", "StrF"]
   -- Extract first element of /ID array as the file identifier.
   fileId <- case Map.lookup "ID" trailer of
     Just (PDFArray (PDFString i : _)) -> Right i
     _ -> Left "Trailer /ID missing or not an array of strings"
   key <- computeFileEncKey encDict fileId
   Right (makeAESDecryptor key, makeAESEncryptor key)
+  where
+    revision k = case Map.lookup k encDict of
+      Just (PDFInt n) -> Right n
+      Just v          -> Left ("/" <> BSC.unpack k <> " has an unexpected value: " <> show v)
+      Nothing         -> Left ("Encrypt dict missing /" <> BSC.unpack k)
+    -- Does /StmF or /StrF name an /AESV2 crypt filter in /CF?
+    aesv2CryptFilter cf key =
+      case Map.lookup key encDict of
+        Just (PDFName name) ->
+          case Map.lookup name cf of
+            Just (PDFDict f) ->
+              case Map.lookup "CFM" f of
+                Just (PDFName "AESV2") -> Right ()
+                Just cfm -> Left ("Unsupported crypt filter /CFM " <> show cfm <> " for /" <> BSC.unpack key
+                                  <> " (this library supports only /AESV2, AES-128-CBC)")
+                Nothing  -> Left ("Crypt filter /" <> BSC.unpack name <> " has no /CFM")
+            Just f  -> Left ("The crypt filter /" <> BSC.unpack name <> " is not a dictionary: " <> show f)
+            Nothing -> Left ("/" <> BSC.unpack key <> " names the crypt filter /" <> BSC.unpack name
+                             <> ", which /CF does not define")
+        Just v  -> Left ("/" <> BSC.unpack key <> " has an unexpected value: " <> show v)
+        Nothing -> Left ("Encrypt dict missing /" <> BSC.unpack key)
 
 -- | Load the Encrypt dictionary by direct offset (it is never itself
 -- encrypted, so no decryptor is needed).
@@ -82,8 +123,8 @@ loadEncryptDict bs xref n _genNum =
     Just (XRefObjStm _ _) -> Left "Encrypt dict inside an ObjStm (not supported)"
 
 -- | Compute the 16-byte file encryption key for the empty user password using
--- the Standard Security Handler algorithm (PDF spec §7.6.3.3, Algorithm 2).
--- This handles R=3 and R=4 (the iterations step).
+-- the Standard Security Handler algorithm (PDF spec §7.6.3.3, Algorithm 2),
+-- with the R≥3 iteration step that revision 4 uses.
 computeFileEncKey
   :: Map ByteString PDFValue   -- ^ the @\/Encrypt@ dictionary
   -> ByteString                -- ^ first element of the @\/ID@ array

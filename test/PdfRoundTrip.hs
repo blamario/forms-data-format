@@ -7,7 +7,7 @@ import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef (IORef, newIORef, modifyIORef, readIORef)
-import Data.List (elemIndex, foldl', isPrefixOf, sort)
+import Data.List (elemIndex, foldl', isInfixOf, isPrefixOf, sort)
 import Data.Maybe (fromJust, listToMaybe)
 import System.Exit (exitFailure, exitSuccess)
 import Data.Word (Word8)
@@ -250,6 +250,44 @@ octalLabelPDF =
     , "<< /Fields [ 7 0 R ] /DR << /Font << /Helv 5 0 R >> >> >>"
     , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Octal) /V () /Rect [100 730 400 745] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
     ]
+
+-- | 'simplePDF' with an @\/Encrypt@ dictionary spliced into its trailer, so
+-- that parsing exercises the encryption validation.  The rest of the document
+-- is ordinary unencrypted bytes; the point is what the library says when it
+-- meets an @\/Encrypt@ dictionary it cannot or can honour.
+withEncryptDict :: BS.ByteString -> BS.ByteString
+withEncryptDict dict =
+  let (before, rest) = BS.breakSubstring "/Root" simplePDF
+  in before <> "/Encrypt << " <> dict <> " >> " <> rest
+
+-- | An @\/Encrypt@ dictionary of a revision or cipher this library does not
+-- implement must be rejected with a clear \"unsupported\" message.  Before the
+-- validation existed, such a document got a key derived the revision-4 way
+-- from whatever @\/O@ and @\/P@ happened to hold, and every string decrypted
+-- silently to garbage.  A supported dictionary gets past the validation.
+testRejectsUnsupportedEncryption :: FailRef -> IO ()
+testRejectsUnsupportedEncryption ref = do
+  let cases =
+        [ ( "/Filter /Standard /V 5 /R 5 /P -1 /O <0055> /U <0055>"
+          , "AES-256 encryption (/V 5, /R 5)" )
+        , ( "/Filter /Standard /V 2 /R 3 /P -1 /O <0055> /U <0055>"
+          , "RC4 encryption (/V 2, /R 3)" )
+        , ( "/Filter /Standard /V 4 /R 4 /CF <</StdCF <</CFM /V2>>>> /StmF /StdCF /StrF /StdCF /P -1 /O <0055> /U <0055>"
+          , "an RC4 (/CFM /V2) crypt filter" ) ]
+  mapM_ (\(dict, why) ->
+           case parsePDF (withEncryptDict dict) of
+             Right _  -> modifyIORef ref ("a PDF with " <> why <> " should not parse without a password" :)
+             Left err -> assertM ref ("a PDF with " <> why <> " should be rejected as unsupported, not with: " <> err)
+                           ("Unsupported" `isInfixOf` err))
+        cases
+  -- The dictionary of the shape the CRA forms carry gets past the validation:
+  -- whatever it fails with afterwards (there is no real key material here),
+  -- it is not rejected as unsupported.
+  let supported = "/Filter /Standard /V 4 /R 4 /CF <</StdCF <</CFM /AESV2 /Length 16>>>> /StmF /StdCF /StrF /StdCF /P -1 /O <0055> /U <0055>"
+  case parsePDF (withEncryptDict supported) of
+    Right _  -> return ()
+    Left err -> assertM ref ("a supported /Encrypt dictionary should pass the validation, but was rejected with: " <> err)
+                  (not ("Unsupported" `isInfixOf` err))
 
 -- ---------------------------------------------------------------------------
 -- Test runner
@@ -793,6 +831,7 @@ main = do
   run "xref form follows the document"       testXRefFormFollowsDocument
   run "xref-stream document filled twice"    testFillXRefStreamTwice
   run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
+  run "unsupported encryption is rejected"   testRejectsUnsupportedEncryption
   failures <- readIORef failRef
   if null failures
     then do

@@ -92,6 +92,14 @@ executable pdf-to-labels
                       optparse-applicative >= 0.15 && < 0.19,
                       forms-data-format
 
+flag qpdf
+    description: Cross-check the library's output and field extraction with
+                 the qpdf executable (https://qpdf.org) in the test suite.
+                 The checks skip themselves at run time when no qpdf is found;
+                 the flag only controls whether they are built.
+    default:     True
+    manual:      False
+
 test-suite pdf-round-trip
     type:             exitcode-stdio-1.0
     main-is:          PdfRoundTrip.hs
@@ -99,3 +107,12 @@ test-suite pdf-round-trip
     default-language: Haskell2010
     build-depends:    base == 4.*, bytestring,
                       forms-data-format
+    if flag(qpdf)
+        -- qpdf is a C++/CMake project with no Cabal package, so it cannot be
+        -- declared as a build-tool-depends; extra-tools is the declarative
+        -- registration.  The tests look the executable up on the PATH (or
+        -- take it from the QPDF environment variable) and skip themselves
+        -- when it is not there.
+        extra-tools:      qpdf
+        build-depends:    directory, process
+        cpp-options:      -DWITH_QPDF

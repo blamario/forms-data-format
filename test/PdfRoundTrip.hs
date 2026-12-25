@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE OverloadedStrings #-}
 -- | Integration tests for the PDF round-trip: parsePDF ∘ fillPDF ≈ id.
 module Main (main) where
@@ -9,8 +10,15 @@ import qualified Data.ByteString.Char8 as BSC
 import Data.IORef (IORef, newIORef, modifyIORef, readIORef)
 import Data.List (elemIndex, foldl', isInfixOf, isPrefixOf, sort)
 import Data.Maybe (fromJust, listToMaybe)
-import System.Exit (exitFailure, exitSuccess)
+import System.Exit (ExitCode (..), exitFailure, exitSuccess)
 import Data.Word (Word8)
+#ifdef WITH_QPDF
+import Control.Exception (finally)
+import System.Directory (findExecutable, getTemporaryDirectory, removeFile)
+import System.Environment (lookupEnv)
+import System.IO (hClose, openBinaryTempFile)
+import System.Process (readCreateProcessWithExitCode, proc)
+#endif
 
 import Text.FDF (FDF (..), Field (..), FieldContent (..))
 import qualified Text.FDF as FDF
@@ -50,7 +58,7 @@ simplePDF :: BS.ByteString
 simplePDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 6 0 R ] >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
   , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
   , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /V (Hello) /Rect [100 700 400 720] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
@@ -64,7 +72,7 @@ floatRectPDF :: BS.ByteString
 floatRectPDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 6 0 R ] >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
   , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
   -- /Rect uses 0.05 – a value whose show representation is "5.0e-2"
@@ -78,7 +86,7 @@ radioPDF :: BS.ByteString
 radioPDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 7 0 R 8 0 R 9 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 7 0 R 8 0 R 9 0 R ] >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
   , "<< /Fields [ 6 0 R 9 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
   -- Radio group: /V / means empty-name selection (unselected)
@@ -107,13 +115,13 @@ formPDF :: BS.ByteString
 formPDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 4 0 R 6 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 4 0 R 6 0 R ] >>"
   , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /Rect [100 700 400 720] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
   , "<< /Fields [ 4 0 R 6 0 R ] /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA 8 0 R >>"
   , "<< /Type /Annot /Subtype /Widget /FT /Btn /T (CheckBox1) /AS /Off /Rect [100 650 120 670] /P 3 0 R"
     <> " /AP << /N << /1 9 0 R /Off 10 0 R >> >> >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
-  , "<< /Length 20 >>\nstream\n<xdp>fake</xdp>\nendstream"
+  , "<< /Length 15 >>\nstream\n<xdp>fake</xdp>\nendstream"
   , appearanceStream, appearanceStream
   ]
 
@@ -170,7 +178,7 @@ hybridPDF =
   let contents =
         [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"                                -- 1
         , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"                                      -- 2
-        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R 8 0 R ] >>"  -- 3
+        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 6 0 R 8 0 R ] >>"  -- 3
         , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"                           -- 4
         , "<< /Fields [ 6 0 R 8 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"                  -- 5
         , widget 700 720 "TextField1" "Hello"                                                -- 6, stream-only
@@ -207,7 +215,7 @@ xrefStreamPDF :: BS.ByteString
 xrefStreamPDF = makeXRefStreamPDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 6 0 R ] >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
   , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
   , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /V (Hello) /Rect [100 700 400 720] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
@@ -503,7 +511,7 @@ binaryStringPDF :: BS.ByteString
 binaryStringPDF = makePDF
   [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
   , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
-  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 6 0 R ] >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 6 0 R ] >>"
   , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
   , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
   -- /V contains raw bytes 0x80, 0xFE which are invalid UTF-8
@@ -577,7 +585,7 @@ testFillBOMOnlyEmptyUnchanged ref =
         [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>"
         , "<< /Type /Pages /Kids [ 5 0 R ] /Count 1 >>"
         , "<< /Fields [ 5 0 R ] >>"
-        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [ 5 0 R ] >>"
+        , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 5 0 R ] >>"
         -- /V is the two-byte string FE FF, written with octal escapes.
         , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (BOM) /V (\\376\\377) /Rect [100 700 400 720] /DA (/Helv 12 Tf 0 g) >>"
         ]
@@ -836,6 +844,104 @@ testFdfUtf16RoundTrip ref =
          assertM ref "FDF utf16 round-trip: value should survive" $
            content (body fdf') == FieldValue val
 
+#ifdef WITH_QPDF
+-- ---------------------------------------------------------------------------
+-- qpdf cross-checks
+--
+-- The qpdf executable (https://qpdf.org), when available, is an independent
+-- implementation of PDF reading and writing.  These tests feed it what this
+-- library produces and what its fixtures claim to be; they are skipped when
+-- no qpdf can be found (the @QPDF@ environment variable overrides the PATH).
+-- Built only when the @qpdf@ flag is on, which is its default.
+
+-- | The qpdf executable, if one can be found: the @QPDF@ environment variable
+-- overrides, otherwise it is looked up on the @PATH@.
+qpdfPath :: IO (Maybe String)
+qpdfPath = do
+  env <- lookupEnv "QPDF"
+  case env of
+    Just p  -> return (Just p)
+    Nothing -> findExecutable "qpdf"
+
+-- | Run qpdf on a document given as bytes, returning the exit code and the
+-- standard output.
+qpdfRun :: String -> [String] -> BS.ByteString -> IO (ExitCode, String)
+qpdfRun qpdf args bytes = do
+  dir <- getTemporaryDirectory
+  (path, h) <- openBinaryTempFile dir "fdf-qpdf-test.pdf"
+  BS.hPut h bytes
+  hClose h
+  (code, out, err) <- readCreateProcessWithExitCode (proc qpdf (args ++ [path])) ""
+      `finally` removeFile path
+  return (code, out <> err)
+
+-- | A document with one field update applied.
+filledWith :: BS.ByteString -> Field -> IO BS.ByteString
+filledWith original update =
+  case parsePDF original >>= fillPDF (makeFillFDF update) of
+    Left err  -> error ("fixture fillPDF failed: " <> err)
+    Right pdf -> return (serializePDF pdf)
+
+-- | @qpdf --check@ must accept both our fixtures and what our emitter
+-- produces from them: the classic-table fixtures, the cross-reference stream
+-- and hybrid fixtures, and incremental updates onto each kind.
+testQpdfCheck :: String -> FailRef -> IO ()
+testQpdfCheck qpdf ref = do
+  classic   <- filledWith simplePDF (Field { name = "TextField1", content = FieldValue "World" })
+  streamed  <- filledWith xrefStreamPDF (Field { name = "TextField1", content = FieldValue "World" })
+  hybrid    <- filledWith hybridPDF (Field { name = "TextField1", content = FieldValue "World" })
+  textAndBox <- do
+    w <- filledWith formPDF (Field { name = "TextField1", content = FieldValue "World" })
+    filledWith w (Field { name = "CheckBox1", content = FieldNameValue "1" })
+  let cases =
+        [ ("the classic-table fixture", simplePDF)
+        , ("the xref-stream fixture", xrefStreamPDF)
+        , ("the hybrid fixture", hybridPDF)
+        , ("a filled classic-table document", classic)
+        , ("a filled xref-stream document", streamed)
+        , ("a filled hybrid document", hybrid)
+        , ("a document with a text fill and a checkbox fill", textAndBox) ]
+  mapM_ (\(name, bytes) -> do
+           (code, out) <- qpdfRun qpdf ["--check"] bytes
+           assertM ref (name <> ": qpdf --check should accept it, exit " <> show code <> ", " <> takeWhile (/= '\n') out)
+             (code == ExitSuccess))
+        cases
+
+-- | qpdf's extraction of a fixture's fields agrees with ours.
+testQpdfExtraction :: String -> FailRef -> IO ()
+testQpdfExtraction qpdf ref = do
+  (code, out) <- qpdfRun qpdf ["--json", "--json-key=acroform"] formPDF
+  assertM ref "qpdf --json acroform should succeed" (code == ExitSuccess)
+  mapM_ (\expected -> assertM ref ("qpdf should report " <> expected) (expected `isInfixOf` out))
+    [ "\"fullname\": \"TextField1\""
+    , "\"fullname\": \"CheckBox1\""
+    , "\"fieldtype\": \"/Tx\""
+    , "\"fieldtype\": \"/Btn\""
+    , "\"appearancestate\": \"/Off\"" ]
+  -- a field that does hold a value: qpdf must see what we see (qpdf's JSON v2
+  -- spells text strings with a "u:" prefix)
+  (_, simpleOut) <- qpdfRun qpdf ["--json", "--json-key=acroform"] simplePDF
+  mapM_ (\expected -> assertM ref ("qpdf should report " <> expected <> " for the simple fixture")
+                       (expected `isInfixOf` simpleOut))
+    [ "\"fullname\": \"TextField1\"", "\"value\": \"u:Hello\"" ]
+
+-- | qpdf sees the values our emitter wrote, with the kinds we were asked for:
+-- the text value as a string, the check box's value as the name of its on
+-- appearance, the widget's state switched, and the AcroForm asking for
+-- appearances to be regenerated.
+testQpdfFillSemantics :: String -> FailRef -> IO ()
+testQpdfFillSemantics qpdf ref = do
+  world <- filledWith formPDF (Field { name = "TextField1", content = FieldValue "World" })
+  filled <- filledWith world (Field { name = "CheckBox1", content = FieldNameValue "1" })
+  (code, out) <- qpdfRun qpdf ["--json", "--json-key=acroform"] filled
+  assertM ref "qpdf --json acroform should succeed on the filled document" (code == ExitSuccess)
+  mapM_ (\expected -> assertM ref ("qpdf should see " <> expected <> " in the filled document") (expected `isInfixOf` out))
+    [ "\"value\": \"u:World\""
+    , "\"value\": \"/1\""
+    , "\"appearancestate\": \"/1\""
+    , "\"needappearances\": true" ]
+#endif
+
 -- ---------------------------------------------------------------------------
 -- Main
 
@@ -870,6 +976,16 @@ main = do
   run "xref-stream document filled twice"    testFillXRefStreamTwice
   run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
   run "unsupported encryption is rejected"   testRejectsUnsupportedEncryption
+#ifdef WITH_QPDF
+  mqpdf <- qpdfPath
+  case mqpdf of
+    Nothing -> putStrLn "  SKIP  qpdf cross-checks (qpdf executable not found; set QPDF to enable)"
+    Just qpdf -> do
+      putStrLn ("  (qpdf cross-checks using " <> qpdf <> ")")
+      run "qpdf --check accepts our PDFs"        (testQpdfCheck qpdf)
+      run "qpdf extraction agrees with parsePDF" (testQpdfExtraction qpdf)
+      run "qpdf sees the filled semantics"       (testQpdfFillSemantics qpdf)
+#endif
   failures <- readIORef failRef
   if null failures
     then do

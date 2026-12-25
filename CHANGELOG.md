@@ -27,6 +27,10 @@
   RC4) or an unsupported crypt filter is now rejected with an explicit
   message instead of being decrypted with a revision-4 key, which silently
   produced garbage.
+* `fieldLabels` assembles a field's label from its text fragments in reading
+  order — lines from top to bottom, within a line from left to right — and
+  trims the fragments, instead of concatenating them in the order the
+  content stream happened to draw them, with their raw spacing.
 
 ## 0.4 -- 2026-03-18
 

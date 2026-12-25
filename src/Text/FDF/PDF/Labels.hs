@@ -16,7 +16,7 @@ module Text.FDF.PDF.Labels (
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.List (minimumBy, nub)
+import Data.List (minimumBy, nub, sortBy)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, maybeToList)
@@ -265,13 +265,18 @@ anyHasFieldName loadObj = fmap or . mapM check
 -- | Assign each text fragment to at most one field — the one whose
 -- bounding box is nearest.  This prevents overlapping proximity zones
 -- from causing the same label to appear under multiple fields.
+--
+-- The fragments of a field are combined in reading order (see 'readingOrder')
+-- and their text trimmed, so that a label does not depend on the order in
+-- which the generator happened to draw the strings nor keep their edge
+-- spacing.
 assignExclusively :: Map Int [TextFragment] -> [FieldRect] -> Map FieldRect [Text]
 assignExclusively pageTextMap allRects =
   let rectsByPage :: Map Int [Rect]
       rectsByPage = Map.fromListWith (++)
         [(p, [r]) | (p, r) <- allRects]
       assignPage pageNum frags =
-        [ ((pageNum, nr), fragmentText f)
+        [ ((pageNum, nr), f)
         | f <- frags
         , not (Text.null (Text.strip (fragmentText f)))
         , nr <- maybeToList
@@ -280,8 +285,36 @@ assignExclusively pageTextMap allRects =
       allAssignments = concatMap
         (\(pn, frags) -> assignPage pn frags)
         (Map.toList pageTextMap)
-  in Map.fromListWith (++)
-       [(rect, [txt]) | (rect, txt) <- allAssignments]
+      fragmentsPerRect = Map.fromListWith (++)
+        [(rect, [f]) | (rect, f) <- allAssignments]
+  in Map.map (pure . labelText . readingOrder) fragmentsPerRect
+
+-- | The label text of a field's assigned fragments: each trimmed, joined
+-- with single spaces.
+labelText :: [TextFragment] -> Text
+labelText = Text.unwords . map (Text.strip . fragmentText)
+
+-- | Sort fragments the way they are read on the page: lines from top to
+-- bottom, and within a line from left to right.  Fragments whose baselines
+-- differ by less than a couple of points count as one line.  (The content
+-- stream draws fragments in whichever order its generator chose, which is
+-- neither.)
+readingOrder :: [TextFragment] -> [TextFragment]
+readingOrder = concatMap (sortBy (comparing fragmentX)) . groupLines . sortBy (flip (comparing fragmentY))
+  where
+    -- Precondition: the lines in the accumulator are non-empty, and the
+    -- fragments arrive sorted by descending baseline.
+    groupLines = foldr step []
+    step f (line : lines')
+      | sameBaseline f line = (f : line) : lines'
+    step f lines' = [f] : lines'
+    sameBaseline f (l : _) = abs (fragmentY f - fragmentY l) <= lineTolerance
+    sameBaseline _ []      = False
+
+-- | How far apart two baselines can be and still count as one line of text,
+-- in points.
+lineTolerance :: Double
+lineTolerance = 2
 
 -- | Find the nearest field rectangle to a text fragment, considering only
 -- rectangles within the proximity margin.  Returns 'Nothing' if no

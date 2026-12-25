@@ -289,6 +289,25 @@ testRejectsUnsupportedEncryption ref = do
     Left err -> assertM ref ("a supported /Encrypt dictionary should pass the validation, but was rejected with: " <> err)
                   (not ("Unsupported" `isInfixOf` err))
 
+-- | Like 'labelledPDF', but the fragments are drawn out of reading order and
+-- with padding around their text: on one line, @(world)@ — the right-hand
+-- part — is drawn before @(Hello)@, the left-hand part; a lower line follows,
+-- padded with spaces.  The label must come out as it is read.
+outOfOrderLabelPDF :: BS.ByteString
+outOfOrderLabelPDF =
+  let streamData = "BT\n/Helv 12 Tf\n1 0 0 1 100 700 Tm\n(world) Tj\n1 0 0 1 60 700 Tm\n(Hello) Tj\n1 0 0 1 60 660 Tm\n(  padded  ) Tj\nET"
+      streamObj  = "<< /Length " <> BSC.pack (show (BS.length streamData))
+                    <> " >>\nstream\n" <> streamData <> "\nendstream"
+  in makePDF
+    [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 6 0 R >>"
+    , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+    , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [ 7 0 R ] /Resources << /Font << /Helv 5 0 R >> >> >>"
+    , streamObj
+    , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    , "<< /Fields [ 7 0 R ] /DR << /Font << /Helv 5 0 R >> >> >>"
+    , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (Order) /V () /Rect [60 690 400 712] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+    ]
+
 -- ---------------------------------------------------------------------------
 -- Test runner
 
@@ -771,6 +790,24 @@ testHybridTrailerCarriesXRefStm ref =
              assertM ref "the filled value survives" (contentOf "TextField1" filled == Just (FieldValue "World"))
              assertM ref "the untouched stream-only field survives too" (contentOf "StreamOnly" filled == Just (FieldValue "SO"))
 
+-- | A label assembled from fragments that were drawn out of reading order,
+-- and with padding around their text, comes out as it is read: lines from
+-- top to bottom, within a line from left to right, and trimmed.  (The
+-- fragments used to be concatenated in the order the generator drew them,
+-- with their raw spacing: \"world Hello   padded\".)
+testLabelReadingOrder :: FailRef -> IO ()
+testLabelReadingOrder ref =
+  case parsePDF outOfOrderLabelPDF of
+    Left err  -> modifyIORef ref (("parsePDF outOfOrderLabelPDF: " <> err) :)
+    Right pdf ->
+      case fieldLabels pdf of
+        Left err -> modifyIORef ref (("fieldLabels: " <> err) :)
+        Right fields ->
+          case [f | f <- fields, name f == "Order"] of
+            [f] -> assertM ref "the label should read \"Hello world padded\": reading order, trimmed" $
+                     content f == FieldValue "Hello world padded"
+            _   -> modifyIORef ref ("fieldLabels: Order field not found" :)
+
 -- | fieldLabels on a PDF with no form fields should return an empty list.
 testFieldLabelsNoFields :: FailRef -> IO ()
 testFieldLabelsNoFields ref =
@@ -818,6 +855,7 @@ main = do
   run "fillPDF is idempotent"                testFillIdempotent
   run "fieldLabels maps text to fields"      testFieldLabels
   run "octal-escaped label decodes"          testOctalEscapedLabel
+  run "label fragments in reading order"     testLabelReadingOrder
   run "fieldLabels on no-field PDF"          testFieldLabelsNoFields
   run "FDF UTF-16BE round-trip with parens"  testFdfUtf16RoundTrip
   run "name/string value serialization"      testFieldNameValueSerialization

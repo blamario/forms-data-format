@@ -8,7 +8,7 @@
 --
 -- * §7.5 – File structure (cross-reference tables and streams, incremental updates)
 
-module Text.FDF.PDF.Serialize (applyUpdate, appendIncrementalUpdate) where
+module Text.FDF.PDF.Serialize (applyUpdate, appendIncrementalUpdate, FieldEntry (..), KidSlot (..)) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -39,27 +39,58 @@ import Text.FDF.PDF.Types
 
 type UpdateAcc = Either String ([(ObjRef, Map ByteString PDFValue)], Int)
 
+-- | Where a field's anonymous widget kids live: in their own indirect
+-- objects, or directly in the field's @\/Kids@ array at the given index.
+data KidSlot = KidIndirect ObjRef | KidDirect !Int
+  deriving (Eq, Show)
+
+-- | One field that an update can land on: its object, its dictionary, the
+-- normal appearance states its own @\/AP@ offers, and — for a button field
+-- whose widgets are anonymous kids — those kids with their dictionaries and
+-- normal appearance states.
+data FieldEntry = FieldEntry
+  { entryRef    :: ObjRef
+  , entryDict   :: Map ByteString PDFValue
+  , entryStates :: [ByteString]
+  , entryKids   :: [(KidSlot, Map ByteString PDFValue, [ByteString])]
+  }
+
 -- | Add a modified field entry for one leaf-value update.
 --
 -- The update says both what the new value is and which of the two kinds it is:
 -- a 'FieldNameValue' is written as a PDF name (@\/V \/x@), a 'FieldValue' as a
 -- string (@\/V (x)@).  A check box or radio button holds a name, the one naming
 -- the appearance state to display; its 'FieldValue' equivalent is an empty value.
+--
+-- For a button field with anonymous widget kids (a radio group is the typical
+-- case) the value goes to the field and each kid's @\/AS@ follows it: the kid
+-- whose normal appearance offers the named state is switched to it, the others
+-- to @\/Off@.  The kids' dictionaries are separate objects when indirect, so
+-- they are emitted as updates of their own.
 applyUpdate
-  :: Map (NonEmpty Text) (ObjRef, Map ByteString PDFValue)
+  :: Map (NonEmpty Text) FieldEntry
   -> UpdateAcc
   -> (NonEmpty Text, FieldContent)
   -> UpdateAcc
 applyUpdate _pathMap (Left err) _ = Left err
 applyUpdate pathMap (Right (objs, maxN)) (path, newContent) =
   case Map.lookup path pathMap of
-    Nothing        -> Right (objs, maxN)  -- field not in PDF, skip
-    Just (ref, d)  ->
-      let pdfVal = newPDFValue d newContent
-          newDict = setAppearanceState d pdfVal
-      in if unchanged d pdfVal
+    Nothing       -> Right (objs, maxN)  -- field not in PDF, skip
+    Just entry ->
+      let pdfVal = newPDFValue (entryDict entry) newContent
+          (newDict, kidUpdates) = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal
+          parentObj = (entryRef entry, foldl' applyDirectKid (Map.insert "V" pdfVal newDict)
+                         [(slot, kd) | (slot@(KidDirect _), kd, _) <- kidUpdates])
+          kidObjs = [(r, kd) | (KidIndirect r, kd, _) <- kidUpdates]
+      in if unchanged entry pdfVal
            then Right (objs, maxN)  -- already at the desired value; skip (idempotency)
-           else Right ((ref, Map.insert "V" pdfVal newDict) : objs, maxN)
+           else Right (parentObj : kidObjs ++ objs, maxN)
+  where
+    applyDirectKid pd (KidDirect idx, kd) =
+      case Map.lookup "Kids" pd of
+        Just (PDFArray ks) -> Map.insert "Kids" (PDFArray (replaceAt idx (PDFDict kd) ks)) pd
+        _                  -> pd
+    replaceAt i x xs = [if j == i then x else y | (j, y) <- zip [0 ..] xs]
 
 -- | The PDF value to store in @\/V@ for the given new content of the field
 -- whose current dictionary is @d@.
@@ -73,54 +104,69 @@ newPDFValue _ (FieldNameValue v) = PDFName (Text.encodeUtf8 v)
 newPDFValue _ (FieldValue v)     = PDFString (encodePDFStringValue v)
 newPDFValue d (Children _)       = fromMaybe PDFNull (Map.lookup "V" d)
 
--- | Would storing @pdfVal@ in the field's @\/V@ leave the field as it is?
+-- | Would storing @pdfVal@ in the field leave it as it is?
 --
--- This is deliberately more than a byte comparison of @\/V@, because the same
--- value has many spellings and a form may use any of them:
+-- The @\/V@ comparison is deliberately more than a byte comparison, because
+-- the same value has many spellings and a form may use any of them:
 --
 --   * a field with no @\/V@ at all holds the empty value, which is also what
 --     'parsePDF' reports for it;
 --   * the empty value may be stored as a UTF-16BE string consisting of just the
 --     BOM (@\\xFE\\xFF@), which Adobe LiveCycle writes.
 --
--- Comparing raw bytes rewrote every such field on every fill.
-unchanged :: Map ByteString PDFValue -> PDFValue -> Bool
-unchanged d pdfVal =
-  case (Map.lookup "V" d, pdfVal) of
-    (Nothing,                 PDFString new) -> Text.null (decodePDFString new)
-    (Just (PDFString old),    PDFString new) -> decodePDFString old == decodePDFString new
-    (Just (PDFName old),      PDFName new)   -> old == new
-    (Just PDFNull,            PDFString new) -> Text.null (decodePDFString new)
-    _                                        -> False
+-- Comparing raw bytes rewrote every such field on every fill.  The kids must
+-- also be unchanged: a mere @\/V@ comparison would still switch them.
+unchanged :: FieldEntry -> PDFValue -> Bool
+unchanged entry pdfVal =
+  null (snd kidChanges) && unchangedV (entryDict entry) pdfVal
+  where
+    kidChanges = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal
+    unchangedV d pv =
+      case (Map.lookup "V" d, pv) of
+        (Nothing,                 PDFString new) -> Text.null (decodePDFString new)
+        (Just (PDFString old),    PDFString new) -> decodePDFString old == decodePDFString new
+        (Just (PDFName old),      PDFName new)   -> old == new
+        (Just PDFNull,            PDFString new) -> Text.null (decodePDFString new)
+        _                                        -> False
 
--- | Give the widget dictionary @d@ the appearance state that goes with its new
--- value @pdfVal@, returning @d@ unchanged if it has none to set.
+-- | Give a button field and its anonymous widget kids the appearance states
+-- that go with the new value @pdfVal@, returning the field's dictionary and
+-- the kids whose @\/AS@ changed.
 --
 -- A check box or radio button shows the appearance stream named by its @\/AS@
 -- entry, /not/ whatever @\/V@ says; a viewer keeps displaying @\/AS \/Off@ after
--- a mere change of @\/V@.  So for a button the state is set along with the
--- value: the new value itself when it names one of the widget's normal
--- appearance streams, and @\/Off@ for an empty value.
-setAppearanceState :: Map ByteString PDFValue -> PDFValue -> Map ByteString PDFValue
-setAppearanceState d pdfVal
-  | Map.lookup "FT" d == Just (PDFName "Btn") =
-      case pdfVal of
-        PDFName nm | nm `elem` normalAppearanceStates d -> Map.insert "AS" pdfVal d
-        PDFString s | Text.null (decodePDFString s)    -> Map.insert "AS" (PDFName "Off") d
-        _                                               -> d
-  | otherwise = d
-
--- | The names of the normal appearance streams a widget offers, i.e. the keys
--- of its @\/AP@ dictionary's @\/N@ entry.  @\/Off@ and the rest of the
--- appearance dictionary may be stored as indirect references, which are
--- followed one level.
-normalAppearanceStates :: Map ByteString PDFValue -> [ByteString]
-normalAppearanceStates d =
-  case Map.lookup "AP" d of
-    Just (PDFDict ap) -> case Map.lookup "N" ap of
-      Just (PDFDict n) -> Map.keys n
-      _                -> []
-    _                  -> []
+-- a mere change of @\/V@.  The widget that offers the named state among its
+-- normal appearance streams is switched to it, the other kids to @\/Off@, and
+-- an empty value switches every kid to @\/Off@.  (This is what qpdf's
+-- @setRadioButtonValue@ does.)
+setAppearanceState
+  :: Map ByteString PDFValue                            -- ^ the field's dictionary
+  -> [ByteString]                                       -- ^ its own normal appearance states
+  -> [(KidSlot, Map ByteString PDFValue, [ByteString])] -- ^ its anonymous widget kids
+  -> PDFValue                                           -- ^ the new value
+  -> (Map ByteString PDFValue, [(KidSlot, Map ByteString PDFValue, [ByteString])])
+setAppearanceState d ownStates kids pdfVal
+  | Map.lookup "FT" d /= Just (PDFName "Btn") = (d, [])
+  | otherwise =
+      let d' = case pdfVal of
+            PDFName nm | nm `elem` ownStates -> Map.insert "AS" pdfVal d
+            PDFString s | Text.null (decodePDFString s) && not (null ownStates) ->
+                            Map.insert "AS" (PDFName "Off") d
+            _ -> d
+          kidUpdates =
+            [ (slot, Map.insert "AS" (PDFName newState) kd, states)
+            | (slot, kd, states) <- kids
+            , let newState = setKidState states pdfVal
+            , Map.lookup "AS" kd /= Just (PDFName newState) ]
+      in (d', kidUpdates)
+  where
+    -- The state a kid shows for the value: the value itself when the kid's
+    -- normal appearance offers it, /Off otherwise; the empty value is /Off.
+    setKidState states pv = case pv of
+      PDFName nm | nm `elem` states -> nm
+                 | otherwise        -> "Off"
+      PDFString s | Text.null (decodePDFString s) -> "Off"
+      _                               -> "Off"
 
 -- | Decode a raw PDF string (literal or hex) to 'Text'.
 -- Strings starting with a UTF-16BE BOM are decoded accordingly; otherwise

@@ -41,7 +41,7 @@ import Text.FDF.PDF.Decompress (decompressStream)
 import Text.FDF.PDF.Decrypt (Decryptor, Encryptor, buildDecryptor)
 import Text.FDF.PDF.Labels (buildFieldLabels)
 import Text.FDF.PDF.Parse (parseIndirectObject, parseValue, dropWS, parseDict)
-import Text.FDF.PDF.Serialize (applyUpdate, appendIncrementalUpdate)
+import Text.FDF.PDF.Serialize (applyUpdate, appendIncrementalUpdate, FieldEntry (..), KidSlot (..))
 import Text.FDF.PDF.Types
 import Text.FDF.PDF.XRef (parseXRefChain)
 
@@ -99,11 +99,22 @@ fillPDF fdf pdf = do
   pathMap <- buildPathMap pdfBytes (formXRef doc) (formDecryptor doc) [] (formFields doc)
   -- Collect leaf-value updates from FDF, then apply them: a list of (objNum, new dict)
   (changed, _) <- foldl' (applyUpdate pathMap) (Right ([], formSize doc)) (collectUpdates [] (body fdf))
-  let newBytes = if null changed
+  -- The rewritten AcroForm goes to the object it came from; one that was a
+  -- direct dictionary in the catalog has no object, so it becomes a new one
+  -- in the first free slot, and /Size grows to cover it.  (The incremental
+  -- update's cross-reference stream, if one is needed, takes the next slot
+  -- after that.)
+  let acroObjNum = case formAcroRef doc of
+        Just (n, _) -> n
+        Nothing     -> formSize doc
+      grownSize = case formAcroRef doc of
+        Just _  -> formTrailer doc
+        Nothing -> Map.adjust (\(PDFInt n) -> PDFInt (n + 1)) "Size" (formTrailer doc)
+      newBytes = if null changed
         then pdfBytes
         else appendIncrementalUpdate (formEncryptor doc) pdfBytes (formXRefOffset doc)
-                                    (xrefIsStream pdfBytes (formXRefOffset doc)) (formTrailer doc)
-                                    ((formAcroRef doc, updatedAcroForm (formAcroForm doc)) : changed)
+                                    (xrefIsStream pdfBytes (formXRefOffset doc)) grownSize
+                                    (((acroObjNum, 0), updatedAcroForm (formAcroForm doc)) : changed)
   -- Re-parse so the returned 'form' accurately reflects *all* fields in the
   -- filled PDF (including those not mentioned in the input FDF).
   parsePDF newBytes
@@ -143,12 +154,15 @@ data Form = Form
   , formDecryptor  :: Decryptor
   , formEncryptor  :: Encryptor
   , formSize       :: !Int                       -- ^ the trailer's @\/Size@: one more than any object's number
-  , formAcroRef    :: !ObjRef                    -- ^ the AcroForm dictionary's object
+  , formAcroRef    :: !(Maybe ObjRef)            -- ^ the AcroForm dictionary's object, if it is indirect
   , formAcroForm   :: Map ByteString PDFValue    -- ^ the AcroForm dictionary
   , formFields     :: [PDFValue]                 -- ^ the entries of its @\/Fields@ array
   }
 
 -- | Parse the PDF cross-reference sections and locate the AcroForm.
+--
+-- The @\/AcroForm@ entry of the catalog may be an indirect reference or a
+-- direct dictionary; both occur in real files.
 loadAcroForm :: ByteString -> Either String Form
 loadAcroForm bs = do
   xrefOff         <- findXRefOffset bs
@@ -156,13 +170,35 @@ loadAcroForm bs = do
   (dec, enc)      <- buildDecryptor bs xref trailer
   rootRef         <- dictLookupRef "Root" trailer
   catalog         <- loadDict bs xref dec rootRef
-  acroRef         <- dictLookupRef "AcroForm" catalog
-  acroForm        <- loadDict bs xref dec acroRef
+  (acroRef, acroForm) <- case Map.lookup "AcroForm" catalog of
+    Just (PDFRef n g)  -> (,) (Just (n, g)) <$> loadDict bs xref dec (n, g)
+    Just (PDFDict d)   -> Right (Nothing, d)
+    Just v             -> Left ("/AcroForm has an unexpected value: " <> show v)
+    Nothing            -> Left "The catalog has no /AcroForm entry"
   fieldsArr       <- loadArray bs xref dec "Fields" acroForm
   size            <- toInt =<< maybe (Left "/Size missing from trailer") Right (Map.lookup "Size" trailer)
   Right Form { formXRefOffset = xrefOff, formXRef = xref, formTrailer = trailer
              , formDecryptor = dec, formEncryptor = enc, formSize = size
              , formAcroRef = acroRef, formAcroForm = acroForm, formFields = fieldsArr }
+
+-- | The names of the normal appearance streams a widget offers, i.e. the
+-- keys of its @\/AP@ dictionary's @\/N@ entry.  Every level may be stored as
+-- an indirect reference, which is followed.
+normalStatesOf :: ByteString -> XRef -> Decryptor -> Map ByteString PDFValue -> Either String [ByteString]
+normalStatesOf bs xref dec d =
+  case Map.lookup "AP" d of
+    Nothing   -> Right []
+    Just ap   -> do
+      apV <- loadObject bs xref dec ap
+      case apV of
+        PDFDict apd -> case Map.lookup "N" apd of
+          Nothing -> Right []
+          Just n  -> do
+            nV <- loadObject bs xref dec n
+            case nV of
+              PDFDict nd -> Right (Map.keys nd)
+              _          -> Right []
+        _ -> Right []
 
 -- ---------------------------------------------------------------------------
 -- Finding startxref
@@ -389,15 +425,16 @@ decodePDFString bs
 -- ---------------------------------------------------------------------------
 -- Path → object mapping (for fillPDF)
 
--- | Build a map from field paths (encoded as slash-joined names) to the
--- corresponding (object number, generation, current dict) triple.
+-- | Build a map from field paths to the fields an update can land on: the
+-- field's object and dictionary, and — for a button field whose widgets are
+-- anonymous kids — those kids with where their dictionaries live.
 buildPathMap
   :: ByteString
   -> XRef
   -> Decryptor
   -> [Text]    -- ^ path prefix (ancestor names)
   -> [PDFValue]
-  -> Either String (Map (NonEmpty Text) (ObjRef, Map ByteString PDFValue))
+  -> Either String (Map (NonEmpty Text) FieldEntry)
 buildPathMap bs xref dec prefix refs = do
   entries <- mapM (buildPathEntry bs xref dec prefix) refs
   return (Map.unions entries)
@@ -408,7 +445,7 @@ buildPathEntry
   -> Decryptor
   -> [Text]
   -> PDFValue
-  -> Either String (Map (NonEmpty Text) (ObjRef, Map ByteString PDFValue))
+  -> Either String (Map (NonEmpty Text) FieldEntry)
 buildPathEntry bs xref dec prefix ref = do
   (objNum, objGen) <- case ref of
     PDFRef n g -> Right (n, g)
@@ -423,21 +460,72 @@ buildPathEntry bs xref dec prefix ref = do
       case Map.lookup "Kids" dict of
         Just (PDFArray kids) -> do
           m <- buildPathMap bs xref dec path kids
-          if Map.null m
-            then Right $ Map.singleton pathNE ((objNum, objGen), dict)  -- all kids are widgets
-            else Right m
+          if not (Map.null m)
+            then Right m
+            else do
+              -- All kids are anonymous widgets: the field is a leaf, and the
+              -- kids are the widgets whose /AS follows its value.
+              kids' <- kidEntries bs xref dec kids
+              states <- normalStatesOf bs xref dec dict
+              Right $ Map.singleton pathNE FieldEntry
+                { entryRef = (objNum, objGen), entryDict = dict
+                , entryStates = states, entryKids = kids' }
         Just r@PDFRef{} -> do
           kidsVal <- loadObject bs xref dec r
           case kidsVal of
             PDFArray kids -> do
               m <- buildPathMap bs xref dec path kids
-              if Map.null m
-                then Right $ Map.singleton pathNE ((objNum, objGen), dict)
-                else Right m
+              if not (Map.null m)
+                then Right m
+                else do
+                  kids' <- kidEntries bs xref dec kids
+                  states <- normalStatesOf bs xref dec dict
+                  Right $ Map.singleton pathNE FieldEntry
+                    { entryRef = (objNum, objGen), entryDict = dict
+                    , entryStates = states, entryKids = kids' }
             _ -> Left "Kids is not an array"
-        _ ->
+        _ -> do
           -- This is a leaf field.
-          Right $ Map.singleton pathNE ((objNum, objGen), dict)
+          states <- normalStatesOf bs xref dec dict
+          Right $ Map.singleton pathNE FieldEntry
+            { entryRef = (objNum, objGen), entryDict = dict
+            , entryStates = states, entryKids = [] }
+
+-- | Where each anonymous widget kid of a button field lives: in its own
+-- object when the kid is a reference, or directly in the field's @\/Kids@
+-- array.  Radio groups may nest their widgets below sub-groups, so the kids
+-- are followed recursively; only descendants that offer normal appearances
+-- are collected, since those are the ones whose @\/AS@ follows the group's
+-- value.
+kidEntries
+  :: ByteString
+  -> XRef
+  -> Decryptor
+  -> [PDFValue]
+  -> Either String [(KidSlot, Map ByteString PDFValue, [ByteString])]
+kidEntries bs xref dec = go []
+  where
+    go _    []       = Right []
+    go seen kids     = concat <$> mapM (one seen) (zip [0 :: Int ..] kids)
+    one seen (i, PDFRef n g)
+      | (n, g) `elem` seen = Right []
+      | otherwise = do
+          d <- loadDict bs xref dec (n, g)
+          node (KidIndirect (n, g)) ((n, g) : seen) i d
+    one seen (i, PDFDict d) = node (KidDirect i) seen i d
+    one _    _              = Right []
+    node slot seen i d = do
+      st <- normalStatesOf bs xref dec d
+      deeper <- case Map.lookup "Kids" d of
+        Just (PDFArray ks)  -> go seen ks
+        Just r@PDFRef{}     -> do
+          v <- loadObject bs xref dec r
+          case v of
+            PDFArray ks -> go seen ks
+            _           -> Right []
+        _                   -> Right []
+      let self = [ (slot, d, st) | not (null st) ]
+      return (self ++ deeper)
 
 -- ---------------------------------------------------------------------------
 -- Collecting FDF leaf values

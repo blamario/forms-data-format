@@ -31,6 +31,19 @@
   order — lines from top to bottom, within a line from left to right — and
   trims the fragments, instead of concatenating them in the order the
   content stream happened to draw them, with their raw spacing.
+* The catalog's `/AcroForm` entry may be a direct dictionary as well as an
+  indirect reference; a direct one used to fail the parse with "/AcroForm is
+  not a reference" and is now rewritten as a new object on fill.
+* `fillPDF` switches the appearance state of every widget of a button field
+  to follow the field's new value, descending into radio groups whose
+  widgets sit below sub-groups, instead of only touching the object the
+  update lands on.
+* The test suite gained documents from the qpdf project's own test corpus
+  (`test/files/`, see the README there for their provenance) and, behind the
+  new `qpdf` flag (on by default; the solver may turn it off, and `-f-qpdf`
+  excludes the checks outright), cross-checks of `qpdf --check` and qpdf's
+  own field extraction against this library's — skipped at run time when no
+  qpdf executable is found.
 
 ## 0.4 -- 2026-03-18
 

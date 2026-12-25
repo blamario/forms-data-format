@@ -12,6 +12,7 @@ import Data.List (elemIndex, foldl', isInfixOf, isPrefixOf, sort)
 import Data.Maybe (fromJust, listToMaybe)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess)
 import Data.Word (Word8)
+import qualified Data.Text as T
 #ifdef WITH_QPDF
 import Control.Exception (finally)
 import System.Directory (findExecutable, getTemporaryDirectory, removeFile)
@@ -442,6 +443,10 @@ childrenOf :: FieldContent -> [Field]
 childrenOf (Children kids) = kids
 childrenOf _               = []
 
+-- | The top-level fields of a parsed document.
+leavesOf :: PDF -> [Field]
+leavesOf = childrenOf . formContent
+
 -- | The @\/V@ line with which 'FDF.serialize' emits the given field content,
 -- e.g. @"/V ()"@ or @"/V /On"@; 'Nothing' if there is none.
 valueLine :: FieldContent -> Maybe String
@@ -844,6 +849,96 @@ testFdfUtf16RoundTrip ref =
          assertM ref "FDF utf16 round-trip: value should survive" $
            content (body fdf') == FieldValue val
 
+-- ---------------------------------------------------------------------------
+-- Fixtures from the qpdf test suite
+--
+-- The documents in test/files/ come from the qpdf project's own test corpus
+-- (see test/files/README.md for their provenance).  They cover structures the
+-- synthetic fixtures above do not: an AcroForm that is a direct dictionary in
+-- the catalog, radio groups whose widget kids must follow the group's value,
+-- UTF-16 text values, fields with no /V at all, and encryption revisions this
+-- library does not implement.
+
+fixturePath :: FilePath -> FilePath
+fixturePath name = "test/files/" <> name
+
+-- | The fields of a parsed document, paired with the assertions to make
+-- about them: the leaf count, and the (field name, content) pairs to check.
+assertFixtureParsed :: FailRef -> FilePath -> Int -> [(T.Text, FieldContent)] -> IO ()
+assertFixtureParsed ref file nFields expectations =
+  assertParsed ref file $ \pdf -> do
+    assertM ref (file <> " should expose " <> show nFields <> " fields")
+      (length (leavesOf pdf) == nFields)
+    mapM_ (\(n, expected) ->
+             assertM ref (file <> ": " <> T.unpack n <> " should hold " <> show expected)
+               (contentOf n pdf == Just expected))
+          expectations
+
+-- | Parse a document from the qpdf corpus and check its leaf count and the
+-- contents of the named fields.
+assertParsed :: FailRef -> FilePath -> (PDF -> IO ()) -> IO ()
+assertParsed ref path checks = do
+  bytes <- BS.readFile path
+  case parsePDF bytes of
+    Left err  -> modifyIORef ref (("parsePDF " <> path <> ": " <> err) :)
+    Right pdf -> checks pdf
+
+-- | The documents in test/files/ parsed by this library: leaf counts and the
+-- values of the named fields.  These documents come from real generators and
+-- cover structures the synthetic fixtures do not: a direct AcroForm
+-- dictionary, radio groups, UTF-16 text, absent values, shared field and
+-- annotation dictionaries.
+testQpdfFixturesParse :: FailRef -> IO ()
+testQpdfFixturesParse ref = do
+  assertFixtureParsed ref (fixturePath "button-set.pdf") 11
+    [ ("r1", FieldNameValue "1"), ("r2", FieldNameValue "2")
+    , ("checkbox1", FieldNameValue "Off"), ("checkbox2", FieldNameValue "Yes")
+    , ("checkbox3", FieldNameValue "Off")
+    , ("text", FieldValue ""), ("text2", FieldValue "salad πʬ")
+    , ("combolist1", FieldValue ""), ("list1", FieldValue "")
+    , ("drop1", FieldValue ""), ("combodrop1", FieldValue "") ]
+  assertFixtureParsed ref (fixturePath "field-types.pdf") 11
+    [ ("r1", FieldNameValue "1"), ("checkbox2", FieldNameValue "Yes")
+    , ("text2", FieldValue "salad πʬ") ]
+  assertFixtureParsed ref (fixturePath "form-fields-and-annotations.pdf") 3
+    [ ("Text Box 1", FieldValue "Formy field"), ("Text Box 2", FieldValue "Rot-ccw field")
+    , ("r1", FieldNameValue "2") ]
+  assertFixtureParsed ref (fixturePath "form-no-need-appearances.pdf") 2
+    [ ("Text Box 1", FieldValue ""), ("Text Box 2", FieldValue "") ]
+  assertFixtureParsed ref (fixturePath "form-filled-by-acrobat.pdf") 7
+    [ ("Text Box 1", FieldValue "abc potato"), ("Text Box 2", FieldValue "salad πʬ xyz")
+    , ("Check Box 2", FieldNameValue "Yes") ]
+
+-- | An incremental update onto a fixture keeps the untouched fields and
+-- holds the written ones, also after a second update.
+testQpdfFixtureFill :: FailRef -> IO ()
+testQpdfFixtureFill ref = do
+  bytes <- BS.readFile (fixturePath "button-set.pdf")
+  case parsePDF bytes >>= fillPDF (makeFillFDF Field { name = "r1", content = FieldNameValue "2" }) of
+    Left err -> modifyIORef ref (("fillPDF button-set (radio): " <> err) :)
+    Right r1Filled ->
+      case parsePDF (serializePDF r1Filled)
+             >>= fillPDF (makeFillFDF Field { name = "checkbox1", content = FieldNameValue "Yes" }) of
+        Left err     -> modifyIORef ref (("fillPDF button-set (check box): " <> err) :)
+        Right filled -> do
+          assertM ref "r1 should hold the name 2 after two fills" (contentOf "r1" filled == Just (FieldNameValue "2"))
+          assertM ref "checkbox1 should hold the name Yes after two fills" (contentOf "checkbox1" filled == Just (FieldNameValue "Yes"))
+          assertM ref "checkbox2 should be untouched" (contentOf "checkbox2" filled == Just (FieldNameValue "Yes"))
+
+-- | Documents encrypted with a revision this library does not implement are
+-- rejected with the revision named — these are real files from the qpdf
+-- corpus, not synthetic ones.
+testRejectsQpdfEncrypted :: FailRef -> IO ()
+testRejectsQpdfEncrypted ref =
+  mapM_ (\(file, expected) -> do
+           bytes <- BS.readFile (fixturePath file)
+           case parsePDF bytes of
+             Right _  -> modifyIORef ref (file <> " should be rejected as unsupported" :)
+             Left err -> assertM ref (file <> " should be rejected as unsupported, not with: " <> err)
+                           (expected `isInfixOf` err))
+    [ ("enc-R2,V1.pdf", "/V 1, /R 2")
+    , ("enc-XI-R6,V5,U=view,O=master.pdf", "/V 5, /R 6") ]
+
 #ifdef WITH_QPDF
 -- ---------------------------------------------------------------------------
 -- qpdf cross-checks
@@ -940,6 +1035,48 @@ testQpdfFillSemantics qpdf ref = do
     , "\"value\": \"/1\""
     , "\"appearancestate\": \"/1\""
     , "\"needappearances\": true" ]
+
+-- | qpdf's reading of the copied fixtures agrees with ours: every non-empty
+-- value of the named fields appears under its qualified name.
+testQpdfFixturesAgree :: String -> FailRef -> IO ()
+testQpdfFixturesAgree qpdf ref =
+  mapM_ (\(file, pairs) -> do
+           bytes <- BS.readFile (fixturePath file)
+           (code, out) <- qpdfRun qpdf ["--json", "--json-key=acroform"] bytes
+           assertM ref ("qpdf --json acroform should succeed on " <> file) (code == ExitSuccess)
+           mapM_ (\(field, value) ->
+                    assertM ref (file <> ": qpdf should report " <> field <> " = " <> show value)
+                      (("\"fullname\": \"" <> field <> "\"") `isInfixOf` out
+                       && ("\"value\": \"" <> value <> "\"") `isInfixOf` out))
+                 pairs)
+    [ ("button-set.pdf", [("r1", "/1"), ("r2", "/2"), ("checkbox2", "/Yes"), ("text2", "u:salad πʬ") :: (String, String)])
+    , ("form-fields-and-annotations.pdf", [("Text Box 1", "u:Formy field"), ("r1", "/2")])
+    , ("form-filled-by-acrobat.pdf", [("Text Box 1", "u:abc potato"), ("Text Box 2", "u:salad πʬ xyz"), ("Check Box 2", "/Yes")]) ]
+
+-- | Filling a radio group through the library switches the widgets: qpdf
+-- sees the group's new value, the kid whose appearance offers it switched
+-- on, the kid that used to be on switched off, and the untouched group's
+-- widgets alone.
+testQpdfRadioFillSemantics :: String -> FailRef -> IO ()
+testQpdfRadioFillSemantics qpdf ref = do
+  bytes <- BS.readFile (fixturePath "button-set.pdf")
+  case parsePDF bytes >>= fillPDF (makeFillFDF Field { name = "r1", content = FieldNameValue "2" }) of
+    Left err -> modifyIORef ref (("fillPDF button-set: " <> err) :)
+    Right filled -> do
+      (code, out) <- qpdfRun qpdf ["--json", "--json-key=acroform"] (serializePDF filled)
+      assertM ref "qpdf --json acroform should succeed on the filled radio group" (code == ExitSuccess)
+      let countOf needle = go 0 0
+            where
+              go n _ | [] == needle = n
+              go n i
+                | i > length out - length needle = n
+                | needle `isPrefixOf` drop i out = go (n + 1) (i + 1)
+                | otherwise = go n (i + 1)
+      assertM ref "r1's value should be the name /2" ("\"value\": \"/2\"" `isInfixOf` out)
+      assertM ref "the kid offering /2 should be switched on (r1's and r2's own)" $
+        countOf "\"appearancestate\": \"/2\"" == 2
+      assertM ref "the kid that used to be on should be switched off" $
+        countOf "\"appearancestate\": \"/1\"" == 0
 #endif
 
 -- ---------------------------------------------------------------------------
@@ -976,6 +1113,9 @@ main = do
   run "xref-stream document filled twice"    testFillXRefStreamTwice
   run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
   run "unsupported encryption is rejected"   testRejectsUnsupportedEncryption
+  run "qpdf corpus fixtures parse"           testQpdfFixturesParse
+  run "qpdf corpus fixture fill"             testQpdfFixtureFill
+  run "qpdf corpus encrypted rejected"       testRejectsQpdfEncrypted
 #ifdef WITH_QPDF
   mqpdf <- qpdfPath
   case mqpdf of
@@ -985,6 +1125,8 @@ main = do
       run "qpdf --check accepts our PDFs"        (testQpdfCheck qpdf)
       run "qpdf extraction agrees with parsePDF" (testQpdfExtraction qpdf)
       run "qpdf sees the filled semantics"       (testQpdfFillSemantics qpdf)
+      run "qpdf agrees on the corpus fixtures"   (testQpdfFixturesAgree qpdf)
+      run "qpdf sees the radio fill semantics"   (testQpdfRadioFillSemantics qpdf)
 #endif
   failures <- readIORef failRef
   if null failures

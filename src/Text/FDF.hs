@@ -246,8 +246,8 @@ parser = FDF
   <* (string "/FDF" <* takeCharsWhile (== ' ') <* lineEnd <?> "end header")
   <* begin
   <* (string "/Fields [" <* takeCharsWhile (== ' ') <* lineEnd <?> "fields")
-  <*> field
-  <* (string "]" <* takeCharsWhile (== ' ') <* lineEnd <?> "end the fields")
+  <*> (rootOf <$> many field
+       <* (string "]" <* takeCharsWhile (== ' ') <* lineEnd <?> "end the fields"))
   <* (end <?> "end the body")
   <*> extract ((end <?> "end the object")
                <> string "endobj" <> lineEnd
@@ -287,6 +287,13 @@ field = Field <$ begin
                                 <|> chr . sum <$> sequenceA [(64 *) <$> octalDigit, (8 *) <$> octalDigit, octalDigit]))
     octalDigit = digitToInt <$> octDigit
     utf8from16 (ByteStringUTF8 bs) = ByteStringUTF8 (encodeUtf8 $ decodeUtf16BE bs)
+
+-- | The root of a parsed @\/Fields@ array: the single field it holds, or —
+-- when pdftk's generate_fdf writes several sibling fields — a nameless field
+-- wrapping them.
+rootOf :: [Field] -> Field
+rootOf [f] = f
+rootOf fs  = Field { name = "", content = Children fs }
 
 begin :: Parser ByteStringUTF8 ByteStringUTF8
 begin = string "<<" *> lineEnd <?> "<<"

@@ -45,7 +45,10 @@
   of `qpdf --check` and qpdf's own field extraction against this library's,
   and of pdftk's field extraction and `fill_form` against the FDF this
   library writes — all skipped at run time when the executable in question
-  is not found.
+  is not found.  The pdftk checks assert equality of results: pdftk's field
+  extraction of the corpus documents matches this library's, and filling the
+  same updates through pdftk and through this library produces the same
+  field values.
 
 ## 0.4 -- 2026-03-18
 

@@ -3,12 +3,12 @@
 -- | Integration tests for the PDF round-trip: parsePDF ∘ fillPDF ≈ id.
 module Main (main) where
 
-import Control.Monad (unless)
+import Control.Monad (forM_, unless)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BSC
 import Data.IORef (IORef, newIORef, modifyIORef, readIORef)
-import Data.List (elemIndex, foldl', isInfixOf, isPrefixOf, sort)
+import Data.List (elemIndex, foldl', isPrefixOf, isSuffixOf, isInfixOf, nub, sort, (\\))
 import Data.Maybe (fromJust, listToMaybe)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess)
 import Data.Word (Word8)
@@ -17,7 +17,8 @@ import qualified Data.Text.Encoding as TE
 import Data.Text.Encoding.Error (lenientDecode)
 #if defined(WITH_QPDF) || defined(WITH_PDFTK)
 import Control.Exception (finally)
-import System.Directory (findExecutable, getTemporaryDirectory, removeFile)
+import System.Directory (findExecutable, getTemporaryDirectory, listDirectory, removeFile)
+import qualified System.Directory
 import System.Environment (lookupEnv)
 import System.IO (hClose, openBinaryTempFile)
 import System.Process (createProcess, proc, waitForProcess, CreateProcess (..), StdStream (..))
@@ -864,6 +865,12 @@ testFdfUtf16RoundTrip ref =
 fixturePath :: FilePath -> FilePath
 fixturePath name = "test/files/" <> name
 
+-- | Every @.pdf@ in @test/files/@, sorted: dropping a new document into the
+-- directory is all it takes to bring it under the sweeps below.
+fixtureFiles :: IO [FilePath]
+fixtureFiles =
+  sort . filter (".pdf" `isSuffixOf`) <$> System.Directory.listDirectory "test/files"
+
 -- | The fields of a parsed document, paired with the assertions to make
 -- about them: the leaf count, and the (field name, content) pairs to check.
 assertFixtureParsed :: FailRef -> FilePath -> Int -> [(T.Text, FieldContent)] -> IO ()
@@ -884,6 +891,21 @@ assertParsed ref path checks = do
   case parsePDF bytes of
     Left err  -> modifyIORef ref (("parsePDF " <> path <> ": " <> err) :)
     Right pdf -> checks pdf
+
+-- | Every document in test/files/ either parses with this library or is
+-- rejected for its unsupported encryption — nothing else.  Adding a new
+-- document to the directory brings it under this sweep automatically.
+testCorpusFilesParse :: FailRef -> IO ()
+testCorpusFilesParse ref = do
+  files <- fixtureFiles
+  assertM ref "the fixture directory should contain documents" (not (null files))
+  forM_ files $ \file -> do
+    bytes <- BS.readFile (fixturePath file)
+    case parsePDF bytes of
+      Right _ -> return ()
+      Left err
+        | "Unsupported encryption revision" `isInfixOf` err -> return ()
+        | otherwise -> modifyIORef ref ((file <> " neither parses nor is a documented rejection: " <> err) :)
 
 -- | The documents in test/files/ parsed by this library: leaf counts and the
 -- values of the named fields.  These documents come from real generators and
@@ -1062,6 +1084,68 @@ testQpdfFillSemantics qpdf ref = do
     , "\"appearancestate\": \"/1\""
     , "\"needappearances\": true" ]
 
+-- | For every fixture this library parses, pdftk's own generate_fdf
+-- extraction agrees with ours: every field pdftk reports must appear here
+-- with the same value.  (pdftk may skip fields — e.g. button-set's
+-- checkbox1 — so the comparison runs in that direction only.)
+testPdftkExtractionAgreesSweep :: String -> FailRef -> IO ()
+testPdftkExtractionAgreesSweep pdftk ref = do
+  files <- fixtureFiles
+  forM_ files $ \file -> do
+    bytes <- BS.readFile (fixturePath file)
+    case parsePDF bytes of
+      Left _  -> return ()  -- rejected for its encryption; covered elsewhere
+      Right pdf -> do
+        (code, fdfBytes) <- withTempFile bytes $ \p ->
+                              toolRunBS pdftk [p, "generate_fdf", "output", "-"]
+        assertM ref (file <> ": pdftk generate_fdf should succeed") (code == ExitSuccess)
+        case FDF.parse fdfBytes of
+          Left err -> modifyIORef ref ((file <> ": pdftk's FDF should parse with this library: " <> err) :)
+          Right fdf -> do
+            let theirs = leafPairs (body fdf)
+                ours   = leafPairs (body (form pdf))
+            mapM_ (\(n, v) ->
+                     assertM ref (file <> ": pdftk's " <> show n <> " = " <> show v
+                                  <> " should match this library's " <> show (lookup n ours))
+                       (lookup n ours == Just v))
+              theirs
+
+-- | For every fixture this library parses, qpdf's acroform view agrees with
+-- ours (the same distinct field names) and qpdf --check accepts the
+-- document.
+testQpdfCorpusSweep :: String -> FailRef -> IO ()
+testQpdfCorpusSweep qpdf ref = do
+  files <- fixtureFiles
+  forM_ files $ \file -> do
+    bytes <- BS.readFile (fixturePath file)
+    case parsePDF bytes of
+      Left _  -> return ()  -- rejected for its encryption; covered elsewhere
+      Right pdf -> do
+        (code, checkOut) <- withTempFile bytes $ \p -> toolRunBS qpdf ["--check", p]
+        -- ExitFailure 3 means "succeeded with warnings": these documents are
+        -- third-party inputs and may carry pre-existing warnings of their own.
+        assertM ref (file <> ": qpdf --check should accept it, exit " <> show code
+                     <> ", " <> BSC.unpack (BSC.takeWhile (/= '\n') checkOut))
+          (code == ExitSuccess || code == ExitFailure 3)
+        (_, js) <- withTempFile bytes $ \p -> toolRunBS qpdf ["--json", "--json-key=acroform", p]
+        let qnames = sort (nub (jsonStringValues "fullname" (BSC.unpack js)))
+            onames = sort (nub (map fst (leafPairs (body (form pdf)))))
+        assertM ref (file <> ": qpdf's field names should agree with ours: "
+                     <> show (qnames \\ onames) <> " vs " <> show (onames \\ qnames))
+          (qnames == onames)
+
+-- | The values of a @\"key\": \"value\"@ member of qpdf's JSON output.
+jsonStringValues :: String -> String -> [String]
+jsonStringValues key = go
+  where
+    pat = "\"" ++ key ++ "\": \""
+    go s | pat `isPrefixOf` s =
+             let rest = drop (length pat) s
+                 (v, rest') = break (== '"') rest
+             in v : go rest'
+    go (c : s) = go s
+    go []      = []
+
 -- | qpdf's reading of the copied fixtures agrees with ours: every non-empty
 -- value of the named fields appears under its qualified name.
 testQpdfFixturesAgree :: String -> FailRef -> IO ()
@@ -1136,6 +1220,55 @@ testPdftkExtractsFields pdftk ref =
         assertM ref "pdftk should extract the field's name" (name (body fdf) == "TextField1")
         assertM ref "pdftk should extract the field's value" (content (body fdf) == FieldValue "Hello")
 
+-- | Every leaf of a parsed form as @(dotted name, value text)@, with
+-- nameless wrapper levels skipped.
+leafPairs :: Field -> [(String, String)]
+leafPairs f = go [] [f]
+  where
+    go _   [] = []
+    go pre (Field { name = n, content = FieldValue v } : more) =
+      leaf (pre ++ [n]) v : go pre more
+    go pre (Field { name = n, content = FieldNameValue v } : more) =
+      leaf (pre ++ [n]) v : go pre more
+    go pre (Field { name = n, content = Children ks } : more) =
+      go (pre ++ [n]) ks ++ go pre more
+    leaf segs v = (T.unpack (T.intercalate "." (filter (not . T.null) segs)), T.unpack v)
+
+testPdftkFillAgrees :: String -> FailRef -> IO ()
+testPdftkFillAgrees pdftk ref = do
+  bytes <- BS.readFile (fixturePath "button-set.pdf")
+  let hierarchical = FDF "1 0 obj\n" (Field { name = "", content = Children
+                          [ Field { name = "r1", content = FieldNameValue "2" }
+                          , Field { name = "checkbox1", content = FieldNameValue "1" }
+                          , Field { name = "text", content = FieldValue "hello world" } ] })
+                          "endobj\ntrailer\n\n<<\n/Root 1 0 R\n>>\n"
+      -- pdftk's fill_form wants a flat /Fields list; it does not traverse
+      -- the nameless root wrapper this library's own FDF uses.
+      flat = BSC.pack $ concat
+        [ "%FDF-1.2\n1 0 obj\n\n<<\n/FDF \n<<\n/Fields [\n"
+        , "<<\n/T (r1)\n/V /2\n>>\n"
+        , "<<\n/T (checkbox1)\n/V /1\n>>\n"
+        , "<<\n/T (text)\n/V (hello world)\n>>\n"
+        , "]\n>>\n>>\nendobj\ntrailer\n\n<<\n/Root 1 0 R\n>>\n%%EOF\n" ]
+  case parsePDF bytes >>= fillPDF hierarchical of
+    Left err -> modifyIORef ref (("ours fill: " <> err) :)
+    Right oursFilled ->
+      withTempFile bytes $ \pdfPath ->
+        withTempFile flat $ \fdfPath ->
+          withTempFile BS.empty $ \outPath -> do
+            (code, _) <- toolRunBS pdftk [pdfPath, "fill_form", fdfPath, "output", outPath]
+            assertM ref "pdftk fill_form should succeed" (code == ExitSuccess)
+            pdftkFilled <- BS.readFile outPath
+            case parsePDF pdftkFilled of
+              Left err -> modifyIORef ref (("pdftk's filled output should parse: " <> err) :)
+              Right p -> do
+                assertM ref "this library's fill should hold checkbox1's on-state"
+                  (contentOf "checkbox1" oursFilled == Just (FieldNameValue "1"))
+                mapM_ (\(n, v) ->
+                         assertM ref ("both fills should set " <> T.unpack n <> " = " <> show v)
+                           (contentOf n oursFilled == Just v && contentOf n p == Just v))
+                  [ ("r1", FieldNameValue "2"), ("text", FieldValue "hello world") ]
+
 -- | pdftk's fill_form consumes the FDF this library writes: the filled
 -- document must be one this library can re-read, with the written value.
 testPdftkFillsOurFdf :: String -> FailRef -> IO ()
@@ -1191,6 +1324,7 @@ main = do
   run "qpdf corpus fixtures parse"           testQpdfFixturesParse
   run "qpdf corpus fixture fill"             testQpdfFixtureFill
   run "qpdf corpus encrypted rejected"       testRejectsQpdfEncrypted
+  run "every corpus document parses"         testCorpusFilesParse
 #ifdef WITH_QPDF
   mqpdf <- qpdfPath
   case mqpdf of
@@ -1202,6 +1336,7 @@ main = do
       run "qpdf sees the filled semantics"       (testQpdfFillSemantics qpdf)
       run "qpdf agrees on the corpus fixtures"   (testQpdfFixturesAgree qpdf)
       run "qpdf sees the radio fill semantics"   (testQpdfRadioFillSemantics qpdf)
+      run "qpdf corpus sweep (check + names)"    (testQpdfCorpusSweep qpdf)
 #endif
 #ifdef WITH_PDFTK
   mpdftk <- pdftkPath
@@ -1211,6 +1346,8 @@ main = do
       putStrLn ("  (pdftk cross-checks using " <> pdftk <> ")")
       run "pdftk extracts our fixtures"          (testPdftkExtractsFields pdftk)
       run "pdftk fills the FDF we write"         (testPdftkFillsOurFdf pdftk)
+      run "pdftk fill agrees with ours"          (testPdftkFillAgrees pdftk)
+      run "pdftk corpus sweep (extraction)"      (testPdftkExtractionAgreesSweep pdftk)
 #endif
   failures <- readIORef failRef
   if null failures

@@ -108,11 +108,8 @@ test-suite pdf-round-trip
     build-depends:    base == 4.*, bytestring, text,
                       forms-data-format
     if flag(qpdf)
-        -- qpdf is a C++/CMake project with no Cabal package, so it cannot be
-        -- declared as a build-tool-depends; extra-tools is the declarative
-        -- registration.  The tests look the executable up on the PATH (or
-        -- take it from the QPDF environment variable) and skip themselves
-        -- when it is not there.
-        extra-tools:      qpdf
+        -- qpdf is a C++/CMake project with no Cabal package, so it cannot be declared as a build-tool-depends. The
+        -- tests look the executable up on the PATH (or take it from the QPDF environment variable) and skip
+        -- themselves when it is not there.
         build-depends:    directory, process
         cpp-options:      -DWITH_QPDF

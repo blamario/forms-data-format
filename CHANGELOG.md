@@ -40,10 +40,12 @@
   update lands on.
 * The test suite gained documents from the qpdf project's own test corpus
   (`test/files/`, see the README there for their provenance) and, behind the
-  new `qpdf` flag (on by default; the solver may turn it off, and `-f-qpdf`
-  excludes the checks outright), cross-checks of `qpdf --check` and qpdf's
-  own field extraction against this library's — skipped at run time when no
-  qpdf executable is found.
+  new `qpdf` and `pdftk` flags (both on by default; the solver may turn them
+  off, and `-f-qpdf` / `-f-pdftk` exclude the checks outright), cross-checks
+  of `qpdf --check` and qpdf's own field extraction against this library's,
+  and of pdftk's field extraction and `fill_form` against the FDF this
+  library writes — all skipped at run time when the executable in question
+  is not found.
 
 ## 0.4 -- 2026-03-18
 

@@ -13,12 +13,14 @@ import Data.Maybe (fromJust, listToMaybe)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess)
 import Data.Word (Word8)
 import qualified Data.Text as T
-#ifdef WITH_QPDF
+import qualified Data.Text.Encoding as TE
+import Data.Text.Encoding.Error (lenientDecode)
+#if defined(WITH_QPDF) || defined(WITH_PDFTK)
 import Control.Exception (finally)
 import System.Directory (findExecutable, getTemporaryDirectory, removeFile)
 import System.Environment (lookupEnv)
 import System.IO (hClose, openBinaryTempFile)
-import System.Process (readCreateProcessWithExitCode, proc)
+import System.Process (createProcess, proc, waitForProcess, CreateProcess (..), StdStream (..))
 #endif
 
 import Text.FDF (FDF (..), Field (..), FieldContent (..))
@@ -939,6 +941,35 @@ testRejectsQpdfEncrypted ref =
     [ ("enc-R2,V1.pdf", "/V 1, /R 2")
     , ("enc-XI-R6,V5,U=view,O=master.pdf", "/V 5, /R 6") ]
 
+#if defined(WITH_QPDF) || defined(WITH_PDFTK)
+-- ---------------------------------------------------------------------------
+-- External-tool helpers shared by the cross-checks
+
+-- | Write bytes to a temporary file, removing it afterwards.
+withTempFile :: BS.ByteString -> (FilePath -> IO a) -> IO a
+withTempFile bytes act = do
+  dir <- getTemporaryDirectory
+  (path, h) <- openBinaryTempFile dir "fdf-test.pdf"
+  BS.hPut h bytes
+  hClose h
+  act path `finally` removeFile path
+
+-- | Run an external tool with the given full argument list, capturing its
+-- standard output (with its error output) as /bytes/: the outputs are not
+-- always text — pdftk's FDF, for one, starts with a binary marker line.
+toolRunBS :: String -> [String] -> IO (ExitCode, BS.ByteString)
+toolRunBS prog args = do
+  dir <- getTemporaryDirectory
+  (outPath, outH) <- openBinaryTempFile dir "fdf-tool-out"
+  (_, _, _, ph) <- createProcess
+    (proc prog args) { std_out = UseHandle outH, std_err = UseHandle outH }
+  code <- waitForProcess ph
+  hClose outH
+  out <- BS.readFile outPath
+  removeFile outPath
+  return (code, out)
+#endif
+
 #ifdef WITH_QPDF
 -- ---------------------------------------------------------------------------
 -- qpdf cross-checks
@@ -962,13 +993,8 @@ qpdfPath = do
 -- standard output.
 qpdfRun :: String -> [String] -> BS.ByteString -> IO (ExitCode, String)
 qpdfRun qpdf args bytes = do
-  dir <- getTemporaryDirectory
-  (path, h) <- openBinaryTempFile dir "fdf-qpdf-test.pdf"
-  BS.hPut h bytes
-  hClose h
-  (code, out, err) <- readCreateProcessWithExitCode (proc qpdf (args ++ [path])) ""
-      `finally` removeFile path
-  return (code, out <> err)
+  (code, out) <- withTempFile bytes $ \p -> toolRunBS qpdf (args ++ [p])
+  return (code, T.unpack (TE.decodeUtf8With lenientDecode out))
 
 -- | A document with one field update applied.
 filledWith :: BS.ByteString -> Field -> IO BS.ByteString
@@ -1079,6 +1105,55 @@ testQpdfRadioFillSemantics qpdf ref = do
         countOf "\"appearancestate\": \"/1\"" == 0
 #endif
 
+#ifdef WITH_PDFTK
+-- ---------------------------------------------------------------------------
+-- pdftk cross-checks
+--
+-- pdftk is the tool this library replaced: these tests check that pdftk can
+-- extract the fields of the documents this library reads, and fill a form
+-- from the FDF this library writes — with this library reading both back.
+
+-- | The pdftk executable, if one can be found: the @PDFTK@ environment
+-- variable overrides, otherwise it is looked up on the @PATH@.
+pdftkPath :: IO (Maybe String)
+pdftkPath = do
+  env <- lookupEnv "PDFTK"
+  case env of
+    Just p  -> return (Just p)
+    Nothing -> findExecutable "pdftk"
+
+-- | pdftk's own FDF extraction of a fixture, read back with this library's
+-- parser: the field must come through with its name and value.
+testPdftkExtractsFields :: String -> FailRef -> IO ()
+testPdftkExtractsFields pdftk ref =
+  withTempFile simplePDF $ \pdfPath -> do
+    (code, fdfBytes) <- toolRunBS pdftk [pdfPath, "generate_fdf", "output", "-"]
+    assertM ref ("pdftk generate_fdf should succeed, exit " <> show code)
+      (code == ExitSuccess)
+    case FDF.parse fdfBytes of
+      Left  err -> modifyIORef ref (("pdftk's FDF should parse with this library: " <> err) :)
+      Right fdf -> do
+        assertM ref "pdftk should extract the field's name" (name (body fdf) == "TextField1")
+        assertM ref "pdftk should extract the field's value" (content (body fdf) == FieldValue "Hello")
+
+-- | pdftk's fill_form consumes the FDF this library writes: the filled
+-- document must be one this library can re-read, with the written value.
+testPdftkFillsOurFdf :: String -> FailRef -> IO ()
+testPdftkFillsOurFdf pdftk ref = do
+  let fdfBytes = FDF.serialize (makeFillFDF Field { name = "TextField1", content = FieldValue "World" })
+  withTempFile simplePDF $ \pdfPath ->
+    withTempFile fdfBytes $ \fdfPath ->
+      withTempFile BS.empty $ \outPath -> do
+        (code, _) <- toolRunBS pdftk [pdfPath, "fill_form", fdfPath, "output", outPath]
+        assertM ref "pdftk fill_form should accept the FDF this library writes"
+          (code == ExitSuccess)
+        filled <- BS.readFile outPath
+        case parsePDF filled of
+          Left  err -> modifyIORef ref (("pdftk's filled output should parse: " <> err) :)
+          Right p   -> assertM ref "pdftk should have written the value into the field"
+                         (formContent p == FieldValue "World")
+#endif
+
 -- ---------------------------------------------------------------------------
 -- Main
 
@@ -1127,6 +1202,15 @@ main = do
       run "qpdf sees the filled semantics"       (testQpdfFillSemantics qpdf)
       run "qpdf agrees on the corpus fixtures"   (testQpdfFixturesAgree qpdf)
       run "qpdf sees the radio fill semantics"   (testQpdfRadioFillSemantics qpdf)
+#endif
+#ifdef WITH_PDFTK
+  mpdftk <- pdftkPath
+  case mpdftk of
+    Nothing -> putStrLn "  SKIP  pdftk cross-checks (pdftk executable not found; set PDFTK to enable)"
+    Just pdftk -> do
+      putStrLn ("  (pdftk cross-checks using " <> pdftk <> ")")
+      run "pdftk extracts our fixtures"          (testPdftkExtractsFields pdftk)
+      run "pdftk fills the FDF we write"         (testPdftkFillsOurFdf pdftk)
 #endif
   failures <- readIORef failRef
   if null failures

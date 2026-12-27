@@ -37,7 +37,8 @@
 * `fillPDF` switches the appearance state of every widget of a button field
   to follow the field's new value, descending into radio groups whose
   widgets sit below sub-groups, instead of only touching the object the
-  update lands on.
+  update lands on.  Signature fields (`/FT /Sig`) are never filled: their
+  `/V` holds the signature, applied by hand or in a signing application.
 * An indirect `/V` that points at a stream object — PDFBox and Acrobat
   store large text-field values that way — is resolved wherever a field's
   value is read: `parsePDF` reports the stream's contents as the field

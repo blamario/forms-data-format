@@ -76,6 +76,13 @@ applyUpdate _pathMap (Left err) _ = Left err
 applyUpdate pathMap (Right (objs, maxN)) (path, newContent) =
   case Map.lookup path pathMap of
     Nothing       -> Right (objs, maxN)  -- field not in PDF, skip
+    Just entry
+      -- Signature fields are never filled by machine: their /V holds (or
+      -- will hold) the signature, applied by hand on a printed form or in a
+      -- signing application.  Writing a plain value over it would turn the
+      -- field into a meaningless text value.
+      | Map.lookup "FT" (entryDict entry) == Just (PDFName "Sig") ->
+          Right (objs, maxN)
     Just entry ->
       let pdfVal = newPDFValue (entryDict entry) newContent
           (newDict, kidUpdates) = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal

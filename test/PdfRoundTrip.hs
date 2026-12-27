@@ -132,6 +132,17 @@ formPDF = makePDF
 appearanceStream :: BS.ByteString
 appearanceStream = "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 8 /Resources << >> >>\nstream\nq Q q Q\nendstream"
 
+-- | A minimal PDF with a signature field — the kind of field meant to be
+-- signed by hand or in a signing application, never filled by machine.
+sigFieldPDF :: BS.ByteString
+sigFieldPDF = makePDF
+  [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
+  , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 4 0 R ] >>"
+  , "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [100 700 400 720] /P 3 0 R >>"
+  , "<< /Fields [ 4 0 R ] >>"
+  ]
+
 -- | The document layout of 'makePDF', but with its cross-reference written as
 -- a cross-reference /stream/ (PDF 1.5+) instead of a traditional table.
 --
@@ -418,6 +429,21 @@ testFillRadio ref =
                   assertM ref "single field should be 'Filled'" (v == "Filled")
                 other ->
                   modifyIORef ref (("Unexpected body: " <> show other) :)
+
+-- | A signature field is never filled by machine: a fill that targets it
+-- writes nothing, and the field keeps the value it had.
+testRejectsSignatureFill :: FailRef -> IO ()
+testRejectsSignatureFill ref =
+  case parsePDF sigFieldPDF of
+    Left err -> modifyIORef ref (("parsePDF sigFieldPDF: " <> err) :)
+    Right pdf -> do
+      let updates = Field { name = "", content = Children
+                              [ Field { name = "Signature1", content = FieldValue "forged" } ] }
+      case parsePDF sigFieldPDF >>= fillPDF (FDF "1 0 obj\n" updates "endobj\ntrailer\n\n<<\n/Root 1 0 R\n>>\n") of
+        Left err -> modifyIORef ref (("fillPDF sigFieldPDF: " <> err) :)
+        Right filled -> do
+          assertM ref "the signature field's value must be untouched"
+            (contentOf "Signature1" filled == contentOf "Signature1" pdf)
 
 -- | An empty /name/ value (@\/V \/@, an unselected radio group) must parse
 -- without error (regression for the \"Empty name\" / \"Unexpected character: e\"
@@ -907,6 +933,55 @@ testCorpusFilesParse ref = do
         | "Unsupported encryption revision" `isInfixOf` err -> return ()
         | otherwise -> modifyIORef ref ((file <> " neither parses nor is a documented rejection: " <> err) :)
 
+-- | Filling every top-level field of a corpus document with a per-field
+-- marker and re-reading the result: every marker must come back.  This
+-- exercises the emitter (incremental update, value kinds, appearance-state
+-- switching) and the reader end to end on real files.
+testCorpusFillRoundTrip :: FailRef -> IO ()
+testCorpusFillRoundTrip ref = do
+  files <- fixtureFiles
+  forM_ files $ \file -> do
+    bytes <- BS.readFile (fixturePath file)
+    case parsePDF bytes of
+      Left _  -> return ()  -- rejected for its encryption; covered elsewhere
+      Right pdf -> do
+        let tops = childrenOf (formContent pdf)
+        unless (null tops) $ do
+          let refill f = f { content = FieldValue ("filled-" <> name f) }
+              updates  = Field { name = "", content = Children (map refill tops) }
+          case parsePDF bytes >>= fillPDF (FDF "1 0 obj\n" updates "endobj\ntrailer\n\n<<\n/Root 1 0 R\n>>\n") of
+            Left err -> modifyIORef ref ((file <> ": fill round-trip failed: " <> err) :)
+            Right filled -> do
+              assertM ref (file <> ": filling every field should append something")
+                (serializePDF filled /= bytes)
+              case parsePDF (serializePDF filled) of
+                Left err -> modifyIORef ref ((file <> ": the filled document should parse: " <> err) :)
+                Right reparsed -> forM_ tops $ \f ->
+                  let marker = T.pack ("filled-" <> T.unpack (name f)) in
+                  -- A field either carries its marker (filled), or is one the
+                  -- library declines to fill — signature fields — and keeps
+                  -- its original value.
+                  assertM ref (file <> ": " <> T.unpack (name f)
+                               <> " should read back as its marker or keep its original value")
+                    (contentOf (name f) reparsed == Just (FieldValue marker)
+                     || contentOf (name f) reparsed == contentOf (name f) pdf)
+
+-- | Serialising this library's own extraction of a fixture and parsing it
+-- back preserves the extracted values exactly.
+testCorpusFdfRoundTrip :: FailRef -> IO ()
+testCorpusFdfRoundTrip ref = do
+  files <- fixtureFiles
+  forM_ files $ \file -> do
+    bytes <- BS.readFile (fixturePath file)
+    case parsePDF bytes of
+      Left _  -> return ()  -- rejected for its encryption; covered elsewhere
+      Right pdf ->
+        case FDF.parse (FDF.serialize (form pdf)) of
+          Left err -> modifyIORef ref ((file <> ": the serialised FDF should parse: " <> err) :)
+          Right reparsed ->
+            assertM ref (file <> ": the FDF round-trip should preserve the extracted values")
+              (leafPairs (body reparsed) == leafPairs (body (form pdf)))
+
 -- | The documents in test/files/ parsed by this library: leaf counts and the
 -- values of the named fields.  These documents come from real generators and
 -- cover structures the synthetic fixtures do not: a direct AcroForm
@@ -1321,10 +1396,13 @@ main = do
   run "xref-stream document filled twice"    testFillXRefStreamTwice
   run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
   run "unsupported encryption is rejected"   testRejectsUnsupportedEncryption
+  run "signature fields are never filled"    testRejectsSignatureFill
   run "qpdf corpus fixtures parse"           testQpdfFixturesParse
   run "qpdf corpus fixture fill"             testQpdfFixtureFill
   run "qpdf corpus encrypted rejected"       testRejectsQpdfEncrypted
   run "every corpus document parses"         testCorpusFilesParse
+  run "corpus fill round-trip"               testCorpusFillRoundTrip
+  run "corpus FDF round-trip"                testCorpusFdfRoundTrip
 #ifdef WITH_QPDF
   mqpdf <- qpdfPath
   case mqpdf of

@@ -447,11 +447,9 @@ testRejectsSignatureFill ref =
 
 -- | An empty /name/ value (@\/V \/@, an unselected radio group) must parse
 -- without error (regression for the \"Empty name\" / \"Unexpected character: e\"
--- bug).  'parsePDF' keeps it as a 'FieldNameValue' both before and after a fill;
--- the empty text is not a valid name, though, so it is serialised as an empty
--- /string/ (@\/V ()@) rather than re-emitted as @\/V \/@.  This is what an
--- unchecked checkbox or radio button in the CRA forms holds, and it keeps the
--- FDF identical to what @pdftk@ writes (see 'testFieldNameValueSerialization').
+-- bug).  'parsePDF' keeps it as a 'FieldNameValue' both before and after a fill,
+-- and the empty text is a valid name, so it serialises back as @\/V \/@ — what
+-- an unchecked checkbox or radio button in the CRA forms holds.
 testEmptyNameRoundTrip :: FailRef -> IO ()
 testEmptyNameRoundTrip ref =
   let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "X" }
@@ -483,10 +481,10 @@ valueLine c = listToMaybe
   [l | l <- lines (BSC.unpack (FDF.serialize (makeFillFDF Field { name = "T", content = c }))), "/V " `isPrefixOf` l]
 
 -- | Which values are serialised as PDF names (@\/V \/x@) and which as strings
--- (@\/V (x)@).  A text is a valid name only if it is non-empty, starts with a
--- letter, and is otherwise ASCII alphanumeric.  In particular the empty value,
--- which is what an unchecked checkbox or unselected radio button holds, and
--- values like @1@ and @2@ that checkbox options use, are serialised as strings.
+-- (@\/V (x)@).  A text is a valid name when it is empty or all ASCII
+-- alphanumeric — the shape of every checkbox and radio-button option, @On@,
+-- @Off@, @1@, @2@, and the empty value of an unchecked box; anything else
+-- falls back to a string.
 testFieldNameValueSerialization :: FailRef -> IO ()
 testFieldNameValueSerialization ref = do
   -- A 'FieldValue' is always a string, whatever the text looks like.
@@ -496,16 +494,18 @@ testFieldNameValueSerialization ref = do
   -- A 'FieldNameValue' holding a text that is not a valid name falls back to a string.
   mapM_ (\(v, expected) -> assertM ref ("a FieldNameValue of " <> show v <> " should serialise as " <> expected)
                                  (valueLine (FieldNameValue v) == Just expected))
-        [("", "/V ()"), ("1", "/V (1)"), ("2", "/V (2)"), ("5", "/V (5)"), ("1st", "/V (1st)")
-        , ("-1", "/V (-1)"), ("2x", "/V (2x)"), ("a-b", "/V (a-b)"), ("a_b", "/V (a_b)")
+        [("-1", "/V (-1)"), ("a-b", "/V (a-b)"), ("a_b", "/V (a_b)")
         , ("a.b", "/V (a.b)"), ("/On", "/V (/On)"), ("On", "/V /On"), ("Off", "/V /Off")
-        , ("a1", "/V /a1"), ("Yes2", "/V /Yes2")]
+        , ("a1", "/V /a1"), ("Yes2", "/V /Yes2"), ("", "/V /"), ("1", "/V /1")
+        , ("2", "/V /2"), ("5", "/V /5"), ("1st", "/V /1st"), ("2x", "/V /2x")]
 
 -- | How 'FDF.mapWithKey' treats the two kinds of value.  A field holding a
 -- string value keeps holding one whatever the new text is.  A field holding a
--- name value is given the kind its new text warrants: an empty text, or one
--- like @1@ or @2@, turns it into a string value, so that an unchecked checkbox
--- or radio button ends up as @\/V ()@ just as @pdftk@ writes it.
+-- name value keeps holding one as long as the new text is a valid name (empty
+-- or ASCII alphanumeric — the shape of checkbox and radio options like @1@,
+-- @2@ and @Off@); any other text turns it into a string value.  Keeping the
+-- name kind for such texts is what keeps the canadian-income-tax regression
+-- goldens (@\/V \/2@, @\/V \/1@, @\/V \/@) intact.
 testMapWithKeyValueKind :: FailRef -> IO ()
 testMapWithKeyValueKind ref = do
   let mapped from v = content (body (FDF.mapWithKey (\_ _ -> v) (makeFillFDF Field { name = "T", content = from })))
@@ -514,11 +514,13 @@ testMapWithKeyValueKind ref = do
         [("On", "/V (On)"), ("", "/V ()"), ("1", "/V (1)"), ("a-b", "/V (a-b)")]
   mapM_ (\(v, expected) -> assertM ref ("mapping a FieldNameValue to " <> show v <> " should give " <> expected)
                               (valueLine (mapped (FieldNameValue "On") v) == Just expected))
-        [("On", "/V /On"), ("Off", "/V /Off"), ("a1", "/V /a1"), ("", "/V ()"), ("1", "/V (1)"), ("2", "/V (2)")]
+        [("On", "/V /On"), ("Off", "/V /Off"), ("a1", "/V /a1"), ("", "/V /"), ("1", "/V /1")
+        , ("2", "/V /2"), ("a-b", "/V (a-b)")]
   -- and the content kinds follow suit
   assertM ref "mapping a FieldValue to \"On\" must keep a FieldValue" (mapped (FieldValue "x") "On" == FieldValue "On")
-  assertM ref "mapping a FieldNameValue to \"\" must give a FieldValue" (mapped (FieldNameValue "On") "" == FieldValue "")
-  assertM ref "mapping a FieldNameValue to \"1\" must give a FieldValue" (mapped (FieldNameValue "On") "1" == FieldValue "1")
+  assertM ref "mapping a FieldNameValue to \"\" must keep a FieldNameValue" (mapped (FieldNameValue "On") "" == FieldNameValue "")
+  assertM ref "mapping a FieldNameValue to \"1\" must keep a FieldNameValue" (mapped (FieldNameValue "On") "1" == FieldNameValue "1")
+  assertM ref "mapping a FieldNameValue to \"2\" must keep a FieldNameValue" (mapped (FieldNameValue "2") "2" == FieldNameValue "2")
   assertM ref "mapping a FieldNameValue to \"On\" must keep a FieldNameValue" (mapped (FieldNameValue "On") "On" == FieldNameValue "On")
 
 -- | A fill-and-parse round-trip on a PDF whose field annotation has
@@ -1375,7 +1377,7 @@ main = do
   run "fill form-less PDF with empty FDF"    testFillNoFields
   run "fill simple text field"               testFillSimple
   run "fill radio PDF (text field only)"     testFillRadio
-  run "empty-name /V / serialises as /V ()"   testEmptyNameRoundTrip
+  run "empty-name /V / round-trips"           testEmptyNameRoundTrip
   run "float /Rect coords survive round-trip" testFloatRectRoundTrip
   run "binary bytes in literal string"        testBinaryStringParse
   run "fillPDF is idempotent"                testFillIdempotent

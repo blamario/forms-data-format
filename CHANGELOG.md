@@ -38,7 +38,23 @@
   to follow the field's new value, descending into radio groups whose
   widgets sit below sub-groups, instead of only touching the object the
   update lands on.
-* The test suite gained documents from the qpdf project's own test corpus
+* An indirect `/V` that points at a stream object — PDFBox and Acrobat
+  store large text-field values that way — is resolved wherever a field's
+  value is read: `parsePDF` reports the stream's contents as the field
+  value (instead of the empty string), and `fillPDF` compares against them,
+  so that filling such a field with the value it already holds writes
+  nothing.
+* `Text.FDF.parse` accepts several sibling fields in `/Fields`, the shape
+  pdftk's `generate_fdf` writes for some documents, wrapping them in a
+  nameless root field; single-root documents parse as before.
+* The test suite gained documents from the qpdf and Apache PDFBox projects'
+  own test corpora (`test/files/`, see the README there for their
+  provenance) and, behind the new `qpdf` and `pdftk` flags (both on by
+  default; the solver may turn them off, and `-f-qpdf` / `-f-pdftk` exclude
+  the checks outright), cross-checks of `qpdf --check` and qpdf's own field
+  extraction against this library's, and of pdftk's field extraction and
+  `fill_form` against the FDF this library writes — all skipped at run time
+  when the executable in question is not found.
   (`test/files/`, see the README there for their provenance) and, behind the
   new `qpdf` and `pdftk` flags (both on by default; the solver may turn them
   off, and `-f-qpdf` / `-f-pdftk` exclude the checks outright), cross-checks

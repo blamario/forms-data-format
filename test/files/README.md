@@ -22,3 +22,18 @@ contributors to the qpdf project, and are distributed under the Artistic
 License 2.0 (`https://opensource.org/license/artistic-2-0`), under which
 qpdf is itself licensed.  They are redistributed here, unmodified, as test
 input; everything else in this repository is BSD-3-Clause.
+
+The following files are copied from the [Apache PDFBox](https://pdfbox.apache.org)
+project's test suite (repository `apache/pdfbox`, directory
+`pdfbox/src/test/resources/org/apache/pdfbox/pdmodel/interactive/form`),
+Copyright © The Apache Software Foundation, licensed under the Apache
+License 2.0 (`https://www.apache.org/licenses/LICENSE-2.0`).  They are
+redistributed here, unmodified, as test input; everything else in this
+repository is BSD-3-Clause.
+
+* `AcroFormsBasicFields.pdf`, `CombTest.pdf`, `DifferentDALevels.pdf`,
+  `MultilineFields.pdf`, `ControlCharacters.pdf` — LibreOffice/Acrobat
+  generated forms covering comb fields, alignment variants, multiline
+  values and control characters in field values.
+* `PDFBOX-3656-SF1199AEG (Complete).pdf` — a real four-page IRS form
+  (FS Form 1199A, Alternative Signing Arrangement), filled by Acrobat.

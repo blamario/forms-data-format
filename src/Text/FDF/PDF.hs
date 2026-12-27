@@ -370,16 +370,40 @@ buildField bs xref dec dict =
   case Map.lookup "T" dict of
     Nothing -> Right Nothing  -- widget annotation without /T; skip it
     _ -> do
-      t    <- decodeFieldText dict "T"
+      t <- decodeFieldText dict "T"
+      -- An indirect /V is resolved before anything reads the value.  Large
+      -- values (PDFBox writes long text-field values this way) live in their
+      -- own stream object, whose decoded contents are the string; a plain
+      -- string object is returned as is; anything else keeps the field's
+      -- empty default.
+      dict' <- resolveIndirectV bs xref dec dict
       cont <- case Map.lookup "Kids" dict of
-        Just (PDFArray kids) -> kidsContent bs xref dec dict kids
+        Just (PDFArray kids) -> kidsContent bs xref dec dict' kids
         Just ref@PDFRef{} -> do
           kidsVal <- loadObject bs xref dec ref
           case kidsVal of
-            PDFArray kids -> kidsContent bs xref dec dict kids
+            PDFArray kids -> kidsContent bs xref dec dict' kids
             _             -> Left "Kids is not an array"
-        _ -> leafFieldValue dict
+        _ -> leafFieldValue dict'
       return $ Just Field { name = t, content = cont }
+
+-- | Resolve an indirect @\/V@ entry in a field dictionary.  Large values
+-- (PDFBox writes long text-field values this way) live in their own stream
+-- object, whose decoded contents are the string; a plain string object is
+-- returned as is; anything else keeps the field's previous state.
+resolveIndirectV :: ByteString -> XRef -> Decryptor -> Map ByteString PDFValue
+                 -> Either String (Map ByteString PDFValue)
+resolveIndirectV bs xref dec dict =
+  case Map.lookup "V" dict of
+    Just v@(PDFRef n _) -> do
+      v' <- case IntMap.lookup n xref of
+        Just (XRefOffset off) -> do
+          (sdict, raw) <- parseStreamAtIndirectLen bs xref dec n off
+          bytes <- decompressStream sdict raw
+          Right (PDFString bytes)
+        _ -> loadObject bs xref dec v
+      Right (Map.insert "V" v' dict)
+    _ -> Right dict
 
 -- | Build the 'FieldContent' for a field's @\/Kids@ array.
 -- If all kids are anonymous widget annotations (no @\/T@), the field is
@@ -450,7 +474,10 @@ buildPathEntry bs xref dec prefix ref = do
   (objNum, objGen) <- case ref of
     PDFRef n g -> Right (n, g)
     _          -> Left "Field entry in /Fields is not a reference"
-  dict <- loadDict bs xref dec (objNum, objGen)
+  dict0 <- loadDict bs xref dec (objNum, objGen)
+  -- the value is resolved so that the idempotency comparison sees the text
+  -- a stream-valued field holds, not its /V reference
+  dict <- resolveIndirectV bs xref dec dict0
   case Map.lookup "T" dict of
     Nothing -> Right Map.empty  -- widget annotation without /T; skip it
     _ -> do

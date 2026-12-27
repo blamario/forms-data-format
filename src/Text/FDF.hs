@@ -7,7 +7,7 @@
 
 module Text.FDF (FDF (FDF, body), Field (Field, name, content), FieldContent (FieldValue, FieldNameValue, Children),
                  insert, delete, update,
-                 mapWithKey, mapFieldWithKey,
+                 mapWithKey, mapFieldWithKey, mapKeys, mapFieldKeys,
                  foldMapWithKey, foldMapFieldWithKey,
                  traverseWithKey, traverseFieldWithKey,
                  parse, serialize) where
@@ -17,7 +17,9 @@ import Data.Bifunctor (bimap)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as ByteString
 import Data.Char (chr, digitToInt, isAscii, isAlphaNum, isSpace, ord)
+import Data.List (partition)
 import Data.List.NonEmpty (NonEmpty((:|)), nonEmpty)
+import Data.Maybe (mapMaybe)
 import Data.Monoid.Instances.ByteString.UTF8 (ByteStringUTF8 (ByteStringUTF8))
 import Data.Monoid.Textual (singleton, toString, toText)
 import Data.Text (Text)
@@ -159,6 +161,50 @@ traverseFieldWithKey f Field{name, content = FieldValue v} = Field name . FieldV
 traverseFieldWithKey f Field{name, content = FieldNameValue v} = Field name . toFieldContent <$> f [name] v
 traverseFieldWithKey f Field{name, content = Children kids} =
   Field name . Children <$> traverse (traverseFieldWithKey $ f . (name:)) kids
+
+-- | Rename the field paths of the FDF, e.g. to migrate filled forms from a previous field naming to the new version.
+-- The function receives each field's full path, in the same form as 'mapWithKey' and 'foldMapWithKey', and returns
+-- the new path. The field tree is rebuilt from the renamed leaf paths in their original order, so a field may move
+-- to another subtree as well as be renamed. Renaming a field to an empty path has the effect of deleting
+-- it. Renaming several fields onto the same value path, or renaming a value and a subtree onto each other is an
+-- error. Empty subtrees of the original tree disappear, since only leaves are remapped.
+mapKeys :: ([Text] -> [Text]) -> FDF -> FDF
+mapKeys f x@FDF{body} = x{body = mapFieldKeys f body}
+
+-- | 'mapKeys' on a single field tree, the field's own name included in each
+-- leaf path.
+mapFieldKeys :: ([Text] -> [Text]) -> Field -> Field
+mapFieldKeys f = rootOf . buildKeysField . map (\(path, value) -> (f path, value)) . flattenField []
+
+-- | The leaves of a field tree, each with its full path, in document order.
+flattenField :: [Text] -> Field -> [([Text], FieldContent)]
+flattenField pre Field{name, content} = case content of
+  Children kids -> concatMap (flattenField (pre <> [name])) kids
+  value         -> [(pre <> [name], value)]
+
+-- | Rebuild a field tree from leaf paths, keeping the leaves' order and
+-- value kinds.  An error signals a collision: an empty path, several leaves
+-- renamed onto one value path, or a value and a subtree renamed onto each
+-- other.
+buildKeysField :: [([Text], FieldContent)] -> [Field]
+buildKeysField [] = []
+buildKeysField ((path, value) : rest) = case nonEmpty path of
+  Nothing -> buildKeysField rest
+  Just (name :| sub) -> Field{name, content} : buildKeysField others
+    where
+      (same, others) = partition (sameHead name) rest
+      sameHead n ((n' : _), _) = n == n'
+      sameHead _ ([], _)       = False
+      subs = (sub, value) : mapMaybe subPath same
+      subPath ((_ : sub'), v) = Just (sub', v)
+      subPath ([], _)         = Nothing
+      direct = [v | ([], v) <- subs]
+      deeper = [(sub', v) | (sub'@(_ : _), v) <- subs]
+      content = case (direct, deeper) of
+        ([v], []) -> v
+        ([], _)   -> Children (buildKeysField deeper)
+        (_, [])   -> error ("mapKeys: several fields renamed to " <> show (name : sub))
+        (_, _)    -> error ("mapKeys: a value and a subtree both renamed to " <> show (name : sub))
 
 serialize :: FDF -> ByteString
 serialize FDF{header, body, trailer} =

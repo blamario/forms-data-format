@@ -3,6 +3,7 @@
 -- | Integration tests for the PDF round-trip: parsePDF ∘ fillPDF ≈ id.
 module Main (main) where
 
+import Control.Exception (ErrorCall, evaluate, try)
 import Control.Monad (forM_, unless)
 import Data.Bits (shiftR)
 import qualified Data.ByteString as BS
@@ -522,6 +523,39 @@ testMapWithKeyValueKind ref = do
   assertM ref "mapping a FieldNameValue to \"1\" must keep a FieldNameValue" (mapped (FieldNameValue "On") "1" == FieldNameValue "1")
   assertM ref "mapping a FieldNameValue to \"2\" must keep a FieldNameValue" (mapped (FieldNameValue "2") "2" == FieldNameValue "2")
   assertM ref "mapping a FieldNameValue to \"On\" must keep a FieldNameValue" (mapped (FieldNameValue "On") "On" == FieldNameValue "On")
+
+-- | 'FDF.mapKeys' renames field paths — what migrates filled forms from
+-- last year's field naming to this year's — preserving the value kinds and
+-- the document order of the leaves, moving fields between subtrees on the
+-- way, and reporting collisions as errors.
+testMapKeys :: FailRef -> IO ()
+testMapKeys ref = do
+  let nestedForm = Field { name = "form1[0]", content = Children
+                           [ Field { name = "Page3[0]", content = Children
+                                     [ Field { name = "Line11410[0]", content = Children
+                                               [Field { name = "Line_11410_Amount[0]", content = FieldValue "123.45" }] }
+                                     , Field { name = "CheckBox[0]", content = FieldNameValue "2" } ] }
+                           , Field { name = "Page4[0]", content = Children
+                                     [ Field { name = "Line10100[0]", content = Children
+                                               [Field { name = "Line_10100_Amount[0]", content = FieldValue "" }] } ] } ] }
+      fdf = FDF "" nestedForm ""
+      paths = FDF.foldMapWithKey (\p _ -> [p])
+      values = FDF.foldMapWithKey (\_ v -> [v])
+  assertM ref "mapKeys id must be the identity" (FDF.mapKeys id fdf == fdf)
+  let f path | path == ["form1[0]", "Page4[0]", "Line10100[0]", "Line_10100_Amount[0]"]
+             = ["form1[0]", "Page3[0]", "Line10199[0]", "Line_10199_Amount[0]"]
+             | otherwise = path
+      moved = FDF.mapKeys f fdf
+  assertM ref "mapKeys must preserve the values"
+    (values moved == ["123.45", "2", ""])
+  assertM ref "mapKeys must move the renamed field into its new subtree, in document order"
+    (paths moved == [["form1[0]", "Page3[0]", "Line11410[0]", "Line_11410_Amount[0]"]
+                    ,["form1[0]", "Page3[0]", "CheckBox[0]"]
+                    ,["form1[0]", "Page3[0]", "Line10199[0]", "Line_10199_Amount[0]"]])
+  collision <- try (evaluate (length (show (FDF.mapKeys (const ["form1[0]", "Same[0]"]) fdf))))
+                 :: IO (Either ErrorCall Int)
+  assertM ref "mapKeys must reject renaming several fields onto one value path"
+    (either (\e -> "several fields renamed" `isInfixOf` show e) (const False) collision)
 
 -- | A fill-and-parse round-trip on a PDF whose field annotation has
 -- fractional /Rect coordinates (e.g. 0.05) whose @show@ representation
@@ -1388,6 +1422,7 @@ main = do
   run "FDF UTF-16BE round-trip with parens"  testFdfUtf16RoundTrip
   run "name/string value serialization"      testFieldNameValueSerialization
   run "mapWithKey value kind"                testMapWithKeyValueKind
+  run "mapKeys renames field paths"          testMapKeys
   run "unchanged values leave the bytes"     testFillUnchangedLeavesBytes
   run "BOM-only empty value is unchanged"    testFillBOMOnlyEmptyUnchanged
   run "only changed fields are written"      testFillWritesOnlyChangedFields

@@ -48,6 +48,8 @@
 * `Text.FDF.parse` accepts several sibling fields in `/Fields`, the shape
   pdftk's `generate_fdf` writes for some documents, wrapping them in a
   nameless root field; single-root documents parse as before.
+* Added `mapKeys` and `mapFieldKeys` to rename the field paths of an FDF —
+  e.g. to migrate filled forms from one form version to another.
 * The test suite gained documents from the qpdf and Apache PDFBox projects'
   own test corpora (`test/files/`, see the README there for their
   provenance) and, behind the new `qpdf` and `pdftk` flags (both on by

@@ -183,9 +183,9 @@ flattenField pre Field{name, content} = case content of
   value         -> [(pre <> [name], value)]
 
 -- | Rebuild a field tree from leaf paths, keeping the leaves' order and
--- value kinds.  An error signals a collision: an empty path, several leaves
--- renamed onto one value path, or a value and a subtree renamed onto each
--- other.
+-- value kinds.  Leaves on empty paths are dropped; an error signals a
+-- collision: several leaves renamed onto one value path, or a value and a
+-- subtree renamed onto each other.
 buildKeysField :: [([Text], FieldContent)] -> [Field]
 buildKeysField [] = []
 buildKeysField ((path, value) : rest) = case nonEmpty path of

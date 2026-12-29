@@ -552,6 +552,12 @@ testMapKeys ref = do
     (paths moved == [["form1[0]", "Page3[0]", "Line11410[0]", "Line_11410_Amount[0]"]
                     ,["form1[0]", "Page3[0]", "CheckBox[0]"]
                     ,["form1[0]", "Page3[0]", "Line10199[0]", "Line_10199_Amount[0]"]])
+  let dropped = FDF.mapKeys (\path -> if path == ["form1[0]", "Page4[0]", "Line10100[0]", "Line_10100_Amount[0]"]
+                                        then []
+                                        else path) fdf
+  assertM ref "mapKeys must delete the field renamed to an empty path, leaving its emptied subtree"
+    (paths dropped == [["form1[0]", "Page3[0]", "Line11410[0]", "Line_11410_Amount[0]"]
+                      ,["form1[0]", "Page3[0]", "CheckBox[0]"]])
   collision <- try (evaluate (length (show (FDF.mapKeys (const ["form1[0]", "Same[0]"]) fdf))))
                  :: IO (Either ErrorCall Int)
   assertM ref "mapKeys must reject renaming several fields onto one value path"

@@ -103,6 +103,28 @@ radioPDF = makePDF
   , "<< /Type /Annot /Subtype /Widget /FT /Tx /T (TextField1) /V (InitVal) /Rect [100 650 400 670] /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
   ]
 
+-- | A PDF with a radio group in the shape the CRA forms use and pdftk fills
+-- them with: the kids' on-state names (@\/0@, @\/1@) differ from the group's
+-- @\/Opt@ export values (@(1)@, @(2)@), and a selected group stores the state
+-- name in @\/V@.  The arguments are the group's @\/V@ spelling and the kids'
+-- @\/AS@ states, so both the blank form (@\/V \/@, kids off) and the
+-- pdftk-filled form (@\/V \/0@, first kid on) are constructible.
+optRadioPDF :: BS.ByteString -> BS.ByteString -> BS.ByteString -> BS.ByteString
+optRadioPDF groupV kid1AS kid2AS = makePDF
+  [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
+  , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 7 0 R 8 0 R ] >>"
+  , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
+  , "<< /FT /Btn /Ff 49152 /T (RadioGroup) /Opt [(1) (2)] /V " <> groupV <> " /Kids [ 7 0 R 8 0 R ] >>"
+  , "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [100 700 120 720] /P 3 0 R /AS " <> kid1AS
+    <> " /AP << /N << /0 9 0 R >> >> >>"
+  , "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [150 700 170 720] /P 3 0 R /AS " <> kid2AS
+    <> " /AP << /N << /1 10 0 R >> >> >>"
+  , "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\non\nendstream"
+  , "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 3 >>\nstream\non\nendstream"
+  ]
+
 -- | A minimal PDF with an AcroForm that has an empty @\/Fields@ array
 -- (i.e. no form fields at all).
 noFieldsPDF :: BS.ByteString
@@ -465,6 +487,58 @@ testEmptyNameRoundTrip ref =
              assertM ref "parsePDF: /V / should parse as a FieldNameValue \"\"" (radioOf pdf == [FieldNameValue ""])
              assertM ref "the radio's value should survive the fill as FieldNameValue \"\"" (radioOf filled == [FieldNameValue ""])
              assertM ref "TextField1 should be 'X' after the fill" (textOf filled == [FieldValue "X"])
+
+-- | A radio group whose kids' on-states (@\/0@, @\/1@) differ from the
+-- group's @\/Opt@ export values (@(1)@, @(2)@) — the shape of the CRA forms'
+-- buttons and of what pdftk writes into them.  Filling by export value stores
+-- the state name in @\/V@ and switches the matching kid on; extraction
+-- translates the state name back to the export value, which is what keeps the
+-- fill idempotent.
+testOptRadioGroup :: FailRef -> IO ()
+testOptRadioGroup ref = do
+  -- a group filled by pdftk (/V /0, first kid on) extracts as the export value
+  case parsePDF (optRadioPDF "/0" "/0" "/Off") of
+    Left err  -> modifyIORef ref (("parsePDF pre-filled optRadioPDF: " <> err) :)
+    Right pdf -> assertM ref "the state name /0 must extract as the export value 1"
+                   (formContent pdf == FieldNameValue "1")
+  -- the blank group extracts as the empty value
+  let blank = optRadioPDF "/" "/Off" "/Off"
+      fdf1 = makeFillFDF Field { name = "RadioGroup", content = FieldNameValue "1" }
+      fdf2 = makeFillFDF Field { name = "RadioGroup", content = FieldNameValue "2" }
+  case parsePDF blank of
+    Left err  -> modifyIORef ref (("parsePDF blank optRadioPDF: " <> err) :)
+    Right pdf -> assertM ref "the blank group must extract as the empty value"
+                   (formContent pdf == FieldNameValue "")
+  -- filling with the first export value writes the state name and switches the kid on
+  case parsePDF blank of
+    Left err  -> modifyIORef ref (("parsePDF blank optRadioPDF: " <> err) :)
+    Right pdf ->
+      case fillPDF fdf1 pdf of
+        Left err     -> modifyIORef ref (("fillPDF optRadioPDF: " <> err) :)
+        Right filled -> do
+          let update = appendedBy blank filled
+          assertM ref "the group must hold the state name /0" (lineStarting "/V " update == Just "/V /0")
+          assertM ref "the first kid must be switched on, as /0" ("/AS /0" `BSC.isInfixOf` update)
+          assertM ref "the unselected kid must not be rewritten" (not ("/AS /Off" `BSC.isInfixOf` update))
+          assertM ref "the filled group must extract as the export value 1"
+                     (formContent filled == FieldNameValue "1")
+          -- and filling the same value again must not write anything
+          case fillPDF fdf1 filled of
+            Left err      -> modifyIORef ref (("re-fill optRadioPDF: " <> err) :)
+            Right filled2 -> assertM ref "re-filling the same export value must not append anything"
+                               (serializePDF filled2 == serializePDF filled)
+  -- filling with the second export value selects the other kid
+  case parsePDF blank of
+    Left err  -> modifyIORef ref (("parsePDF blank optRadioPDF: " <> err) :)
+    Right pdf ->
+      case fillPDF fdf2 pdf of
+        Left err     -> modifyIORef ref (("fillPDF optRadioPDF 2: " <> err) :)
+        Right filled -> do
+          let update = appendedBy blank filled
+          assertM ref "the group must hold the state name /1" (lineStarting "/V " update == Just "/V /1")
+          assertM ref "the second kid must be switched on, as /1" ("/AS /1" `BSC.isInfixOf` update)
+          assertM ref "the filled group must extract as the export value 2"
+                     (formContent filled == FieldNameValue "2")
 
 -- | The children of a 'Children' node, or the empty list for any other content.
 childrenOf :: FieldContent -> [Field]
@@ -1417,6 +1491,7 @@ main = do
   run "fill form-less PDF with empty FDF"    testFillNoFields
   run "fill simple text field"               testFillSimple
   run "fill radio PDF (text field only)"     testFillRadio
+  run "radio /Opt export values round-trip"  testOptRadioGroup
   run "empty-name /V / round-trips"           testEmptyNameRoundTrip
   run "float /Rect coords survive round-trip" testFloatRectRoundTrip
   run "binary bytes in literal string"        testBinaryStringParse

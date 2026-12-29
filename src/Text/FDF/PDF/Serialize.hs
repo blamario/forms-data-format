@@ -10,6 +10,7 @@
 
 module Text.FDF.PDF.Serialize (applyUpdate, appendIncrementalUpdate, FieldEntry (..), KidSlot (..)) where
 
+import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -18,11 +19,11 @@ import qualified Data.ByteString.Lazy as LBS
 import Data.Bits (shiftR)
 import Data.Char (intToDigit)
 import Data.Int (Int64)
-import Data.List (sortOn)
+import Data.List (findIndex, sortOn)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -65,8 +66,11 @@ data FieldEntry = FieldEntry
 -- For a button field with anonymous widget kids (a radio group is the typical
 -- case) the value goes to the field and each kid's @\/AS@ follows it: the kid
 -- whose normal appearance offers the named state is switched to it, the others
--- to @\/Off@.  The kids' dictionaries are separate objects when indirect, so
--- they are emitted as updates of their own.
+-- to @\/Off@.  A value that names an @\/Opt@ export entry instead of an
+-- appearance state is first translated to the matching kid's state name
+-- ('optStateValue'), the way pdftk fills radio groups.  The kids' dictionaries
+-- are separate objects when indirect, so they are emitted as updates of their
+-- own.
 applyUpdate
   :: Map (NonEmpty Text) FieldEntry
   -> UpdateAcc
@@ -84,7 +88,7 @@ applyUpdate pathMap (Right (objs, maxN)) (path, newContent) =
       | Map.lookup "FT" (entryDict entry) == Just (PDFName "Sig") ->
           Right (objs, maxN)
     Just entry ->
-      let pdfVal = newPDFValue (entryDict entry) newContent
+      let pdfVal = optStateValue (entryDict entry) (entryKids entry) (newPDFValue (entryDict entry) newContent)
           (newDict, kidUpdates) = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal
           parentObj = (entryRef entry, foldl' applyDirectKid (Map.insert "V" pdfVal newDict)
                          [(slot, kd) | (slot@(KidDirect _), kd, _) <- kidUpdates])
@@ -110,6 +114,38 @@ newPDFValue :: Map ByteString PDFValue -> FieldContent -> PDFValue
 newPDFValue _ (FieldNameValue v) = PDFName (Text.encodeUtf8 v)
 newPDFValue _ (FieldValue v)     = PDFString (encodePDFStringValue v)
 newPDFValue d (Children _)       = fromMaybe PDFNull (Map.lookup "V" d)
+
+-- | The value to store in a button field's @\/V@ for the requested one.
+--
+-- A radio group whose kids' on-state names differ from their export values
+-- (the CRA forms: on-states @\/0@ and @\/1@ under @\/Opt [(1) (2)]@) must
+-- store the /state name/ in @\/V@ — the specification's canonical form, and
+-- what pdftk writes — while forms address their kids by export value.  So a
+-- requested value that matches an @\/Opt@ entry is replaced by the matching
+-- kid's on-state name, which 'setAppearanceState' then switches on, the
+-- other kids off.  A value matching no @\/Opt@ entry is kept as is, and
+-- still switches the kid offering it as an appearance state.
+optStateValue
+  :: Map ByteString PDFValue                            -- ^ the field's dictionary
+  -> [(KidSlot, Map ByteString PDFValue, [ByteString])] -- ^ its anonymous widget kids
+  -> PDFValue                                           -- ^ the requested value
+  -> PDFValue
+optStateValue d kids pv = fromMaybe pv $ do
+  PDFArray opts <- Map.lookup "Opt" d
+  guard (length opts == length kids)
+  let requested = valueText pv
+  guard (requested /= "")
+  i <- findIndex ((== requested) . optText) opts
+  let (_, _, states) = kids !! i
+  state <- listToMaybe (filter (/= "Off") states)
+  pure (PDFName state)
+  where
+    valueText (PDFName nm)  = Text.decodeLatin1 nm
+    valueText (PDFString s) = decodePDFString s
+    valueText _             = ""
+    optText (PDFString s)   = decodePDFString s
+    optText (PDFName nm)    = Text.decodeLatin1 nm
+    optText _               = ""
 
 -- | Would storing @pdfVal@ in the field leave it as it is?
 --

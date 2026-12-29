@@ -50,6 +50,12 @@
   nameless root field; single-root documents parse as before.
 * Added `mapKeys` and `mapFieldKeys` to rename the field paths of an FDF —
   e.g. to migrate filled forms from one form version to another.
+* A radio group whose kids' on-state names differ from their export values —
+  `/Opt [(1) (2)]` with states `/0` and `/1`, as in the CRA T1 forms — is now
+  read and filled through the `/Opt` mapping, the way pdftk does: `parsePDF`
+  reports the selected kid's export value instead of the raw appearance state
+  (`/V /0` reads as `1`), and `fillPDF` stores the matching kid's state name
+  in `/V` and switches that kid on.
 * The test suite gained documents from the qpdf and Apache PDFBox projects'
   own test corpora (`test/files/`, see the README there for their
   provenance) and, behind the new `qpdf` and `pdftk` flags (both on by

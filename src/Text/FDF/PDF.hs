@@ -26,7 +26,7 @@ import qualified Data.ByteString.Char8 as BSC
 import Data.Char (isDigit, isSpace)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IntMap
-import Data.List (foldl')
+import Data.List (findIndex, foldl')
 import Data.List.NonEmpty (NonEmpty)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Map.Strict (Map)
@@ -356,11 +356,16 @@ parseObjStmHeader bs n = go (dropWS bs) n []
 -- | Load a single field object from a PDF reference.
 loadFieldObj :: ByteString -> XRef -> Decryptor -> PDFValue -> Either String (Maybe Field)
 loadFieldObj bs xref dec ref = do
-  obj  <- loadObject bs xref dec ref
-  dict <- case obj of
-            PDFDict d -> Right d
-            _         -> Left "Field is not a dictionary"
+  dict <- loadFieldDict bs xref dec ref
   buildField bs xref dec dict
+
+-- | Load a field or widget dictionary from a PDF reference.
+loadFieldDict :: ByteString -> XRef -> Decryptor -> PDFValue -> Either String (Map ByteString PDFValue)
+loadFieldDict bs xref dec ref = do
+  obj <- loadObject bs xref dec ref
+  case obj of
+    PDFDict d -> Right d
+    _         -> Left "Field is not a dictionary"
 
 -- | Build a 'Field' from a PDF field dictionary.
 -- Returns 'Nothing' for widget annotations that have no @\/T@ entry and so
@@ -407,17 +412,18 @@ resolveIndirectV bs xref dec dict =
 
 -- | Build the 'FieldContent' for a field's @\/Kids@ array.
 -- If all kids are anonymous widget annotations (no @\/T@), the field is
--- treated as a leaf and its own @\/V@ value is returned instead.
+-- treated as a leaf and its own @\/V@ value is returned instead, translated
+-- through @\/Opt@ ('radioExportValue').
 kidsContent
   :: ByteString -> XRef -> Decryptor
   -> Map ByteString PDFValue  -- ^ the parent field's dictionary (for fallback @\/V@)
   -> [PDFValue]               -- ^ the raw kid references
   -> Either String FieldContent
 kidsContent bs xref dec parentDict kids = do
-  namedKids <- catMaybes <$> mapM (loadFieldObj bs xref dec) kids
-  if null namedKids
-    then leafFieldValue parentDict   -- all kids are widget annotations → leaf
-    else return (Children namedKids)
+  kidDicts <- mapM (loadFieldDict bs xref dec) kids
+  if all (Map.notMember "T") kidDicts
+    then radioExportValue bs xref dec parentDict kidDicts
+    else Children . catMaybes <$> traverse (buildField bs xref dec) kidDicts
 
 -- | Extract the @\/V@ field value from a PDF field dictionary as a 'FieldContent'.
 -- PDF name objects (including empty ones, representing no-selection) are returned
@@ -428,6 +434,37 @@ leafFieldValue dict = case Map.lookup "V" dict of
   Just (PDFString raw) -> Right (FieldValue (decodePDFString raw))
   Just (PDFName nm)    -> Right (FieldNameValue (Text.decodeLatin1 nm))
   Just _               -> Right (FieldValue "")
+
+-- | The value of a button field whose kids are all anonymous widget
+-- annotations — a radio group, typically.
+--
+-- The PDF specification (§12.7.4.2.1) stores in @\/V@ the /appearance state/
+-- of the selected kid, not its export value; the field's @\/Opt@ array maps
+-- the two, its @i@th entry being the export value of the @i@th kid.  pdftk
+-- writes exactly this form: filling the CRA T1 language field with the export
+-- value @1@ stores @\/V \/0@ with the first kid's @\/AS \/0@.  When the stored
+-- name is one of the kids' normal appearance states, the corresponding
+-- @\/Opt@ entry is reported instead — what pdftk's @generate_fdf@ exports,
+-- too.  A name that is no kid's state is already an export value and is
+-- reported as is.
+radioExportValue :: ByteString -> XRef -> Decryptor
+                 -> Map ByteString PDFValue -> [Map ByteString PDFValue]
+                 -> Either String FieldContent
+radioExportValue bs xref dec dict kidDicts = do
+  cont <- leafFieldValue dict
+  kidStates <- mapM (fmap (fmap Text.decodeLatin1) . normalStatesOf bs xref dec) kidDicts
+  case (cont, Map.lookup "FT" dict, Map.lookup "Opt" dict) of
+    (FieldNameValue nm, Just (PDFName "Btn"), Just (PDFArray opts))
+      | nm `notElem` ["", "Off"]
+      , length opts == length kidDicts
+      , Just i <- findIndex (nm `elem`) kidStates
+      , Just export <- optText (opts !! i)
+      -> Right (FieldNameValue export)
+    _ -> Right cont
+  where
+    optText (PDFString s) = Just (decodePDFString s)
+    optText (PDFName nm)  = Just (Text.decodeLatin1 nm)
+    optText _             = Nothing
 
 -- | Decode the value of a string-typed field entry as 'Text'.
 decodeFieldText :: Map ByteString PDFValue -> ByteString -> Either String Text

@@ -802,8 +802,11 @@ testFillCheckBoxUnknownState ref =
          assertM ref "the appearance state stays Off, 2 being no appearance of this box" (lineStarting "/AS " update == Just "/AS /Off")
          assertM ref "it does not become 2" (lineStarting "/AS " update /= Just "/AS /2")
 
--- | Along with the fields, a new version of the AcroForm is written that has
--- viewers regenerate appearances and no longer carries the XFA packets.
+-- | Along with the fields, a new version of the AcroForm is written that no
+-- longer carries the XFA packets, and that does not set @\/NeedAppearances@:
+-- viewers synthesize the missing appearance streams anyway, and the flag
+-- makes poppler regenerate all the pre-built appearances, which perturbs
+-- @pdftotext@ reading order.
 testFillRewritesAcroForm :: FailRef -> IO ()
 testFillRewritesAcroForm ref =
   let fdf = makeFillFDF Field { name = "TextField1", content = FieldValue "World" }
@@ -814,7 +817,7 @@ testFillRewritesAcroForm ref =
              -- The AcroForm is object 5, and it comes first in the update.
              acro = fst (BS.breakSubstring "endobj" update)
          assertM ref "the AcroForm is rewritten, and comes first" (BS.isPrefixOf "5 0 obj\n<<" update)
-         assertM ref "it asks for appearances to be regenerated" (lineStarting "/NeedAppearances " acro == Just "/NeedAppearances true")
+         assertM ref "it does not ask for appearances to be regenerated" (not ("/NeedAppearances" `BS.isInfixOf` acro))
          assertM ref "it no longer carries /XFA" (not ("/XFA" `BS.isInfixOf` acro))
          assertM ref "it keeps its other entries" (all (`BS.isInfixOf` acro) ["/DR <<", "/Fields [", "/DA "])
          -- The XFA packets are merely left unreferenced; their object stays.

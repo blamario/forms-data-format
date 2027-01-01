@@ -121,18 +121,24 @@ fillPDF fdf pdf = do
 
 -- | The AcroForm dictionary as 'fillPDF' rewrites it.
 --
--- @\/NeedAppearances@ is set so that the viewer constructs the appearance
--- streams of the fields itself, from their values.  A form's widgets usually
--- come with a pre-built appearance stream, and that is what gets drawn: a
--- changed @\/V@ alone leaves the old text on the page.  Check boxes are the
--- exception, their appearances are fixed per state and chosen with @\/AS@.
+-- @\/NeedAppearances@ is deliberately left alone.  A viewer without any
+-- appearance stream to draw synthesizes one from the field value anyway —
+-- poppler does, and so does Acrobat — so the flag is not needed to have the
+-- changed fields displayed.  Setting it, on the other hand, makes poppler
+-- regenerate the appearance streams of /all/ fields, and the regenerated
+-- glyphs land slightly off their pre-built positions (a centred text about
+-- 3 points to the right); the perturbed geometry is enough to reorder the
+-- reading-order output of @pdftotext@.  Note that poppler draws a pre-built
+-- appearance stream even when it no longer matches the field's new @\/V@,
+-- with or without the flag; only viewers that honour @\/NeedAppearances@
+-- (Acrobat) rebuild those.
 --
 -- @\/XFA@ is dropped.  An XFA form (made with Adobe LiveCycle) carries its data
 -- in XFA packets, which this library neither reads nor writes; a viewer finding
 -- both shows the XFA data and ignores the AcroForm values written here.  Without
 -- @\/XFA@ the very same widgets are shown as an ordinary AcroForm.
 updatedAcroForm :: Map ByteString PDFValue -> Map ByteString PDFValue
-updatedAcroForm = Map.insert "NeedAppearances" (PDFBool True) . Map.delete "XFA"
+updatedAcroForm = Map.delete "XFA"
 
 -- | Is the cross-reference section at the given offset a cross-reference
 -- stream (PDF 1.5+), as opposed to a traditional table?  A section starts with

@@ -14,10 +14,12 @@
   instead of always following the type of the value already stored, and it
   sets a check box's `/AS` appearance state along with its `/V` so that the
   box is shown ticked.
-* `fillPDF` also rewrites the AcroForm dictionary with `/NeedAppearances true`
-  and without `/XFA`, so that viewers generate the appearance streams of the
-  changed fields from their values rather than drawing the stale ones, and do
-  not prefer the stale XFA data over the written values.
+* `fillPDF` also rewrites the AcroForm dictionary without `/XFA`, so that
+  viewers do not prefer the stale XFA data over the written values.  It no
+  longer sets `/NeedAppearances`: viewers synthesize the appearance streams
+  of fields that lack them anyway, and the flag made poppler regenerate all
+  the pre-built appearances — shifting their glyphs slightly, which reordered
+  the reading-order output of `pdftotext`.
 * The incremental update's trailer carries `/XRefStm` over from the previous
   one, so a hybrid-reference document (§7.5.8.4) stays hybrid and readers
   that start from the newest trailer alone still find the objects located

@@ -89,7 +89,22 @@ applyUpdate pathMap (Right (objs, maxN)) (path, newContent) =
           Right (objs, maxN)
     Just entry ->
       let pdfVal = optStateValue (entryDict entry) (entryKids entry) (newPDFValue (entryDict entry) newContent)
-          (newDict, kidUpdates) = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal
+          (statedDict, asKidUpdates) = setAppearanceState (entryDict entry) (entryStates entry) (entryKids entry) pdfVal
+          -- Rewriting the value leaves any pre-built appearance stream stale
+          -- — pdftk fills of the CRA forms leave widgets whose /AP shows the
+          -- digits of an older value — so it is dropped, from the field and
+          -- from each widget kid, and the viewers rebuild the glyphs from
+          -- /V.  (Button fields keep theirs: their appearances are per state
+          -- and /AS just picks one.)
+          dropAP | Map.lookup "FT" (entryDict entry) == Just (PDFName "Btn") = id
+                 | otherwise                                                 = Map.delete "AP"
+          newDict = dropAP statedDict
+          kidUpdates
+            | Map.lookup "FT" (entryDict entry) == Just (PDFName "Btn") = asKidUpdates
+            | otherwise =
+                [ (slot, dropAP kd, states)
+                | (slot, kd, states) <- entryKids entry
+                , Map.member "AP" kd ]
           parentObj = (entryRef entry, foldl' applyDirectKid (Map.insert "V" pdfVal newDict)
                          [(slot, kd) | (slot@(KidDirect _), kd, _) <- kidUpdates])
           kidObjs = [(r, kd) | (KidIndirect r, kd, _) <- kidUpdates]

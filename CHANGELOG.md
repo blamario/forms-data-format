@@ -19,7 +19,12 @@
   longer sets `/NeedAppearances`: viewers synthesize the appearance streams
   of fields that lack them anyway, and the flag made poppler regenerate all
   the pre-built appearances — shifting their glyphs slightly, which reordered
-  the reading-order output of `pdftotext`.
+  the reading-order output of `pdftotext`.  To keep the drawn glyphs in step
+  with the new values without the flag, `fillPDF` drops the `/AP` entry of
+  every text or choice field it rewrites, along with its widget kids': a
+  pre-built appearance shows the digits of the value it was built for, and
+  pdftotext of a form refilled with `150000.00` kept showing the `150000`
+  that an earlier fill had baked.
 * The incremental update's trailer carries `/XRefStm` over from the previous
   one, so a hybrid-reference document (§7.5.8.4) stays hybrid and readers
   that start from the newest trailer alone still find the objects located

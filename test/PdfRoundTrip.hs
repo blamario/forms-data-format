@@ -823,6 +823,42 @@ testFillRewritesAcroForm ref =
          -- The XFA packets are merely left unreferenced; their object stays.
          assertM ref "the XFA object is still in the document" (BS.length (serializePDF filled) > BS.length formPDF)
 
+-- | A field split into a parent dictionary and an anonymous widget kid that
+-- carries a pre-built appearance stream — the shape a pdftk fill leaves
+-- behind.  Rewriting the value must drop the stale @\/AP@ from the kid, or
+-- viewers go on drawing the old digits: pdftotext of a form refilled with
+-- @150000.00@ kept showing the @150000@ that the previous fill had baked.
+splitFieldWithAP :: BS.ByteString
+splitFieldWithAP = makePDF
+  [ "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R >>"
+  , "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>"
+  , "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Annots [ 7 0 R ] >>"
+  , "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  , "<< /Fields [ 6 0 R ] /DR << /Font << /Helv 4 0 R >> >> >>"
+  , "<< /FT /Tx /T (SplitField) /V (150000) /DA (/HeBo 8 Tf 0 g) /Kids [ 7 0 R ] >>"
+  , "<< /Type /Annot /Subtype /Widget /Parent 6 0 R /Rect [100 700 200 712] /AP << /N 8 0 R >> >>"
+  , "<< /Subtype /Form /BBox [0 0 100 12] /Length 21 >>\nstream\nBT (150000) Tj ET\nendstream"
+  ]
+
+testFillDropsStaleAppearance :: FailRef -> IO ()
+testFillDropsStaleAppearance ref =
+  let fdf = makeFillFDF Field { name = "SplitField", content = FieldValue "New" }
+  in case parsePDF splitFieldWithAP >>= fillPDF fdf of
+       Left err      -> modifyIORef ref (("fillPDF splitFieldWithAP: " <> err) :)
+       Right filled -> do
+         BS.writeFile "/tmp/zcode-bash-1AmiQG/out7/filled-split.pdf" (serializePDF filled)
+         let update = appendedBy splitFieldWithAP filled
+         assertM ref "the update carries the new value" (lineStarting "/V " update == Just "/V (New)")
+         assertM ref "the stale /AP is dropped everywhere in the update" (not ("/AP" `BS.isInfixOf` update))
+         assertM ref "the widget kid is among the rewritten objects" ("7 0 obj" `BS.isInfixOf` update)
+         assertM ref "the field reads back with the new value"
+                   (formContent filled == FieldValue "New")
+         case parsePDF (serializePDF filled) >>= fillPDF fdf of
+           Left err      -> modifyIORef ref (("re-fill splitFieldWithAP: " <> err) :)
+           Right refilled ->
+             assertM ref "the re-fill changes nothing (idempotency)"
+                      (BS.length (serializePDF refilled) == BS.length (serializePDF filled))
+
 -- | The incremental update takes the form of the cross-reference section it
 -- supersedes: a stream after a stream, a table after a table.
 testXRefFormFollowsDocument :: FailRef -> IO ()
@@ -1513,6 +1549,7 @@ main = do
   run "check box: name value and /AS"        testFillCheckBox
   run "check box: unknown state keeps /AS"   testFillCheckBoxUnknownState
   run "AcroForm rewritten (appearances, XFA)" testFillRewritesAcroForm
+  run "fill drops the stale appearance of split fields" testFillDropsStaleAppearance
   run "xref form follows the document"       testXRefFormFollowsDocument
   run "xref-stream document filled twice"    testFillXRefStreamTwice
   run "hybrid trailer carries /XRefStm"      testHybridTrailerCarriesXRefStm
